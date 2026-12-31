@@ -49,6 +49,12 @@ bloodflux "PROMPT" -o hero.png -W 1360 -H 768 -s 7
 - `-o`: `picture.png` if you leave it out. End it in `.png`: any other ending still gets PNG data. The folder must exist, and a file with that name is replaced. For a smaller file on a web page: `sips -s format jpeg -s formatOptions 80 hero.png --out hero.jpg`.
 - Leave `--steps` alone.
 
+If the prompt has quotes, a `$` or a backtick in it, write it to a file with your file tool, not on the command line. Inside `"PROMPT"` the shell takes those for itself: `"a sign that says "OPEN LATE""` stops with *unexpected argument*, and `"a sign that says "OPEN""` paints without telling you that the quotes were lost.
+
+```sh
+bloodflux "$(cat prompt.txt)" -o hero.png
+```
+
 A few versions of one picture:
 
 ```sh
