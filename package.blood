@@ -1,7 +1,7 @@
 /// `bloodflux`: turns text into pictures with FLUX.2 klein 4B or Z-Image Turbo on Apple Silicon, without MLX or Python.
 Package {
     name: "bloodflux"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodflux.main"
     ffi: Ffi {
         symbols: ["*"]
