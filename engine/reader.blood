@@ -58,7 +58,7 @@ pub fn Reader.open(g: Gpu, mut ws: Weights, layers: u64) -> Reader needs { Mtl }
     let r = Reader {
         table: ws.keep(g, "model.embed_tokens.weight", WIDE * VOCAB)?
         layers: []
-        spin: g.floats(spin)?
+        spin: ws.room(g, TEXT * 512)?
         ids: ws.room(g, TEXT * 4)?
         x: ws.room(g, TEXT * WIDE * 4)?
         a: ws.room(g, TEXT * READ_MLP * 2)?
@@ -69,6 +69,7 @@ pub fn Reader.open(g: Gpu, mut ws: Weights, layers: u64) -> Reader needs { Mtl }
         mix: ws.room(g, TEXT * READ_HEADS * 256)?
         out: ws.room(g, TEXT * TEXT_DIM * 4)?
     }
+    g.fill(r.spin, spin)
     r.grow(g, mut ws, layers)?
     r
 }
@@ -113,5 +114,7 @@ pub fn Reader.read(r: Reader, mut g: Gpu, ids: [u32], real: u64, m: u64, layers:
             g.run("keep", [r.x, r.out], Args { h: (i / 9).to_u32(), ..rows }, m, 1, 1, 32)?
             g.sync()
         }
+        // Every layer's matrices, and the attention.
+        g.hand_in(m * WIDE * (READ_HEADS * 256 + READ_KEYS * 256 + 3 * READ_MLP) + m * m * READ_HEADS * 256)?
     }
 }

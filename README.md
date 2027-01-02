@@ -7,7 +7,8 @@
 **Describe a picture. Have it two seconds later.**<br>
 Free AI image generation that runs on your own Mac.
 
-Needs Apple Silicon and macOS 26. Tested on an M5 Max.
+Needs Apple Silicon and macOS 26. Tested on an M5 Max.<br>
+The [command](#from-the-terminal) also paints with FLUX.2 klein on macOS 15 and [with 16 GB of memory](docs/memory-16gb.md).
 
 **[Download the app](https://github.com/CyrisXD/bloodflux/releases/latest/download/BloodFlux.zip)** ·
 [Command line](#from-the-terminal) · [For AI agents](#give-it-to-your-agent)

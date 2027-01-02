@@ -1,0 +1,130 @@
+/// Times each stage of a klein picture without a model: the same GPU calls as the real thing, with
+/// one set of empty weights used for every layer. `bench text|draw|pixels [WIDTH HEIGHT]`.
+namespace bloodflux.bench
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn clock() -> f64 { std.perf.now_ns().to_f64() / 1.0e9 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.PoolTasks } {
+        let why = try {
+            run()?
+            return 0
+        } catch {
+            bloodflux.Trouble { why } => why
+            std.sys.IoError { .. } => "cannot write"
+        }
+        std.sys.Stdio.eprintln("bench: $why")
+        1
+    }
+}
+
+fn packed(g: bloodflux.Gpu, n: u64, k: u64) -> bloodflux.Packed needs { bloodflux.Mtl } fails { bloodflux.Trouble } {
+    bloodflux.Packed { w: g.alloc(n * k)?, s: g.alloc(n * 4)? }
+}
+
+fn painter(g: bloodflux.Gpu) -> bloodflux.Transformer needs { bloodflux.Mtl } fails { bloodflux.Trouble } {
+    let (d, mlp) = (3072u64, 9216u64)
+    let norm = g.alloc(256)?
+    let side = bloodflux.Side { qkv: packed(g, 3 * d, d)?, nq: norm, nk: norm, out: packed(g, d, d)?, up: packed(g, 2 * mlp, d)?, down: packed(g, d, mlp)? }
+    let all = packed(g, 3 * d + 2 * mlp, d)?
+    let single = bloodflux.Single { qkv: all, up: bloodflux.Packed { w: all.w.skip(3 * d * d), s: all.s.skip(3 * d * 4) }, nq: norm, nk: norm, out: packed(g, d, d + mlp)? }
+    let big = g.alloc(6 * d * d * 2)?
+    bloodflux.Transformer {
+        embed_image: big, embed_text: big, time_in: big, time_out: big, mod_image: big, mod_text: big, mod_single: big, mod_last: big, last: big
+        doubles: [bloodflux.Double { image: side, text: side } for _ in 0..5]
+        singles: [single for _ in 0..20]
+    }
+}
+
+fn reader(g: bloodflux.Gpu) -> bloodflux.Reader needs { bloodflux.Mtl } fails { bloodflux.Trouble } {
+    let (wide, mlp, rows) = (2560u64, 9728u64, 512u64)
+    let (small, square, tall) = (g.alloc(wide * 2)?, g.alloc(wide * 4096 * 2)?, g.alloc(wide * mlp * 2)?)
+    let l = bloodflux.ReadLayer { n1: small, q: square, k: square, v: square, nq: small, nk: small, out: square, n2: small, gate: tall, up: tall, down: tall }
+    bloodflux.Reader {
+        // Every piece is number 0, so one row will do.
+        table: small
+        layers: [l for _ in 0..27]
+        spin: g.alloc(rows * 512)?
+        ids: g.alloc(rows * 4)?
+        x: g.alloc(rows * wide * 4)?
+        a: g.alloc(rows * mlp * 2)?
+        qkv: g.alloc(rows * 48 * 256)?
+        q: g.alloc(rows * 32 * 256)?
+        k: g.alloc(rows * 8 * 256)?
+        v: g.alloc(rows * 8 * 256)?
+        mix: g.alloc(rows * 32 * 256)?
+        out: g.alloc(rows * 7680 * 4)?
+    }
+}
+
+/// Weights and bias that every layer of the decoder shares.
+fn conv(w: bloodflux.Buf, b: bloodflux.Buf, n: u64, k: u64) -> bloodflux.Conv { bloodflux.Conv { w, b, n, k } }
+
+fn norm(_w: bloodflux.Buf, b: bloodflux.Buf, k: u64) -> bloodflux.Norm { bloodflux.Norm { w: b, b, k } }
+
+fn residual(w: bloodflux.Buf, b: bloodflux.Buf, n: u64, k: u64) -> bloodflux.Residual {
+    bloodflux.Residual { n1: norm(w, b, k), c1: conv(w, b, n, k), n2: norm(w, b, n), c2: conv(w, b, n, n), skip: if n == k { .None } else { .Some(conv(w, b, n, k)) } }
+}
+
+fn decoder(g: bloodflux.Gpu) -> bloodflux.Decoder needs { bloodflux.Mtl } fails { bloodflux.Trouble } {
+    let (w, b) = (g.alloc(512 * 512 * 18 + 64)?, g.alloc(1024)?)
+    let d = bloodflux.Decoder {
+        before: .Some(bloodflux.Before { mean: b, var: b, mix: conv(w, b, 32, 32) })
+        first: conv(w, b, 512, 32)
+        mid: [residual(w, b, 512, 512), residual(w, b, 512, 512)]
+        look: norm(w, b, 512)
+        q: conv(w, b, 512, 512), k: conv(w, b, 512, 512), v: conv(w, b, 512, 512), out: conv(w, b, 512, 512)
+        residuals: [], grow: []
+        last_norm: norm(w, b, 128)
+        last: conv(w, b, 3, 128)
+    }
+    let levels: [u64; 4] = [512, 512, 256, 128]
+    let k: u64 = 512
+    for i in 0..4 {
+        for _ in 0..3 { d.residuals.push(residual(w, b, levels[i], k)); k = levels[i] }
+        if i < 3 { d.grow.push(conv(w, b, k, k)) }
+    }
+    d
+}
+
+fn run() needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk } fails { std.sys.IoError, bloodflux.Trouble } {
+    let a = std.os.args()
+    let part = if a.len() > 0 { a[0].clone() } else { "draw" }
+    let w = (if a.len() > 2 { a[1].parse_u64() ?? 1024 } else { 1024 }) / 16
+    let h = (if a.len() > 2 { a[2].parse_u64() ?? 1024 } else { 1024 }) / 16
+    let from = clock()
+    let g = bloodflux.Gpu.open(bloodflux.KERNELS)?
+    // Every kernel is built and timed on its own first; then once more the way a picture runs.
+    for timed in [true, false] {
+        g.timed = timed
+        let gpu = match part {
+            "text" => {
+                let r = reader(g)?
+                r.read(mut g, Vec.filled(512, 0u32), 40, 512, 27)?
+                g.finish()?
+            }
+            "draw" => {
+                let t = painter(g)?
+                let c = bloodflux.Transformer.canvas(g, w, h)?
+                t.step(mut g, c, 1.0, 0.9)?
+                let s = g.finish()?
+                c.close(g)
+                s
+            }
+            _ => {
+                let d = decoder(g)?
+                let e = bloodflux.Easel.open(g, w, h)?
+                d.run(mut g, e, g.alloc(w * h * 128 * 4)?)?
+                let s = g.finish()?
+                e.close(g)
+                s
+            }
+        }
+        if timed {
+            say("per kernel, one at a time:")?
+            for name in g.spent.keys() { say("  $name ${bloodflux.short((g.spent.lookup(name) ?? 0.0) * 1000.0)} ms")? }
+        } else { say("$part ${w * 16}x${h * 16}: ${bloodflux.short(gpu)} s of GPU time (one drawing step, or the whole stage); ${bloodflux.short(clock() - from)} s in all")? }
+    }
+}

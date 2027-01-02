@@ -1,0 +1,110 @@
+/// The 8-bit layers: `mm8`, `mm8_gate` and `mm8_add`, in Metal 3 for macOS 15.
+namespace bloodflux
+
+const PLAIN_LAYERS8: str = r##"
+// int8 rows times int8 weights. Each group makes 128 rows of 64 outputs, in eight blocks of 32 x 32:
+// two for each simdgroup. A block is 4 x 4 tiles, and a tile is an 8 x 8 matrix.
+typedef simdgroup_matrix<float, 8, 8> P8M;
+
+// A thread holds two neighbouring numbers of a tile: this is the column and row of the first, as in
+// MLX's steel gemm (MIT, (c) 2023 Apple Inc.).
+inline short2 p8_corner(ushort lane) { return short2(((lane & 1) << 1) | ((lane >> 1) & 4), ((lane >> 1) & 3) | ((lane >> 2) & 4)); }
+inline void p8_put(thread P8M& m, half2 v) { thread auto& e = m.thread_elements(); e[0] = v.x; e[1] = v.y; }
+inline float2 p8_get(thread P8M& m) { thread auto& e = m.thread_elements(); return float2(e[0], e[1]); }
+
+// Where a thread reads: its row of the inputs in each tile, and its two rows of the weights. Rows
+// past the end read the last one instead, and nobody stores what comes out.
+struct P8Rows { int a[4], w[8]; };
+inline P8Rows p8_rows(int row, int col, int m, int n, int first, int k, short2 c) {
+    P8Rows r;
+    UNROLL for (int i = 0; i < 4; i++) r.a[i] = min(row + i * 8 + c.y, m - 1) * k + c.x * 8;
+    UNROLL for (int i = 0; i < 8; i++) r.w[i] = (first + min(col + i / 2 * 8 + c.x + i % 2, n - 1)) * k + c.y * 8;
+    return r;
+}
+
+// Number s of eight neighbours, for both of a thread's places in tile s.
+inline half2 p8_pick(uint2 a, uint2 b, int s) { return half2(as_type<char4>(a[s / 4])[s % 4], as_type<char4>(b[s / 4])[s % 4]); }
+inline half2 p8_pick(uint4 a, int s) { return p8_pick(a.xy, a.zw, s); }
+
+// One block's sums over k, two for every tile and thread. Each turn takes 64 numbers of every row as
+// eight tiles. Which number goes to which tile does not matter for a sum, so a thread gets eight
+// neighbours at once, one for each tile. k must be a multiple of 64.
+// Two tiles by two are multiplied the way of Strassen and Winograd: seven products for eight. The
+// extra sums stay below 512, which a half holds exactly, and the seven totals meet once, at the end.
+// A float total is exact up to 2^24, far above what mixed signs reach. Rows of nothing but +-127 can
+// pass it: the worst such case tried was off by 1/6000 of the largest result possible. Totals kept
+// exact (moved to ints every 192 numbers) cost 5 to 9% in speed.
+inline void p8_sums(device const char* a, device const char* w, int k, P8Rows at, thread float2 (&out)[4][4]) {
+    P8M P[7][2][2];
+    UNROLL for (int z = 0; z < 7; z++) UNROLL for (int i = 0; i < 4; i++) P[z][i / 2][i % 2] = P8M(0);
+    for (int x = 0; x < k; x += 64) {
+        uint4 la[4];
+        uint2 lw[8];
+        UNROLL for (int i = 0; i < 4; i++) la[i] = *(device const uint4*)(a + (at.a[i] + x));
+        UNROLL for (int i = 0; i < 8; i++) lw[i] = *(device const uint2*)(w + (at.w[i] + x));
+        UNROLL for (int s = 0; s < 8; s += 2) {
+            P8M A[7][2], W[7][2];
+            UNROLL for (int i = 0; i < 2; i++) {
+                half2 a11 = p8_pick(la[i], s), a12 = p8_pick(la[i], s + 1), a21 = p8_pick(la[i + 2], s), a22 = p8_pick(la[i + 2], s + 1);
+                half2 s1 = a21 + a22, s2 = s1 - a11;
+                p8_put(A[0][i], a11); p8_put(A[1][i], a12); p8_put(A[2][i], a12 - s2); p8_put(A[3][i], a22);
+                p8_put(A[4][i], s1); p8_put(A[5][i], s2); p8_put(A[6][i], a11 - a21);
+            }
+            UNROLL for (int j = 0; j < 2; j++) {
+                half2 b11 = p8_pick(lw[2 * j], lw[2 * j + 1], s), b21 = p8_pick(lw[2 * j], lw[2 * j + 1], s + 1);
+                half2 b12 = p8_pick(lw[2 * j + 4], lw[2 * j + 5], s), b22 = p8_pick(lw[2 * j + 4], lw[2 * j + 5], s + 1);
+                half2 t1 = b12 - b11, t2 = b22 - t1;
+                p8_put(W[0][j], b11); p8_put(W[1][j], b21); p8_put(W[2][j], b22); p8_put(W[3][j], t2 - b21);
+                p8_put(W[4][j], t1); p8_put(W[5][j], t2); p8_put(W[6][j], b22 - b12);
+            }
+            UNROLL for (int z = 0; z < 7; z++) UNROLL for (int i = 0; i < 2; i++) UNROLL for (int j = 0; j < 2; j++)
+                simdgroup_multiply_accumulate(P[z][i][j], A[z][i], W[z][j], P[z][i][j]);
+        }
+    }
+    UNROLL for (int i = 0; i < 2; i++) UNROLL for (int j = 0; j < 2; j++) {
+        float2 v[7];
+        UNROLL for (int z = 0; z < 7; z++) v[z] = p8_get(P[z][i][j]);
+        float2 u2 = v[0] + v[5], u3 = u2 + v[6];
+        out[i][j] = v[0] + v[1];
+        out[i][j + 2] = u2 + v[4] + v[2];
+        out[i + 2][j] = u3 - v[3];
+        out[i + 2][j + 2] = u3 + v[4];
+    }
+}
+
+#define P8_IN device const char* a [[buffer(0)]], device const float* sa [[buffer(1)]], device const char* w [[buffer(2)]], device const float* sw [[buffer(3)]]
+#define P8_WHERE uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+// The blocks of a simdgroup. All its threads take the same way through: one tile needs every one of them.
+#define P8_BLOCKS short2 c = p8_corner(lane); int m = p.m, n = p.n, k = p.k; \
+    for (int b = sg, row, col; b < 8; b += 4) if (row = g.y * 128 + b / 2 * 32, col = g.x * 64 + b % 2 * 32, row < m && col < n)
+// The numbers of a block that this thread holds and that exist: row y, output x, in e[q] of tile i, j.
+#define P8_EACH UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 4; j++) UNROLL for (int q = 0, y, x; q < 2; q++) \
+    if (y = row + i * 8 + c.y, x = col + j * 8 + c.x + q, y < m && x < n)
+
+kernel void mm8(P8_IN, device half* out [[buffer(4)]], ARGS, P8_WHERE) {
+    P8_BLOCKS {
+        float2 r[4][4];
+        p8_sums(a, w, k, p8_rows(row, col, m, n, 0, k, c), r);
+        P8_EACH out[y * int(p.span) + x] = half(r[i][j][q] * sa[y] * sw[x]);
+    }
+}
+
+// silu(first half of the outputs) * second half; n counts the products.
+kernel void mm8_gate(P8_IN, device half* out [[buffer(4)]], ARGS, P8_WHERE) {
+    P8_BLOCKS {
+        float2 r[4][4], s[4][4];
+        p8_sums(a, w, k, p8_rows(row, col, m, n, 0, k, c), r);
+        p8_sums(a, w, k, p8_rows(row, col, m, n, n, k, c), s);
+        P8_EACH out[y * int(p.span) + x] = half(silu(r[i][j][q] * sa[y] * sw[x]) * (s[i][j][q] * sa[y] * sw[n + x]));
+    }
+}
+
+// residual += gate * outputs.
+kernel void mm8_add(P8_IN, device float* x0 [[buffer(4)]], device const float* gate [[buffer(5)]], ARGS, P8_WHERE) {
+    P8_BLOCKS {
+        float2 r[4][4];
+        p8_sums(a, w, k, p8_rows(row, col, m, n, 0, k, c), r);
+        P8_EACH x0[y * n + x] += r[i][j][q] * sa[y] * sw[x] * gate[x];
+    }
+}
+"##

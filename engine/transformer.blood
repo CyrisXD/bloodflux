@@ -155,20 +155,25 @@ pub fn Transformer.double(t: Transformer, mut g: Gpu, c: Canvas, i: u64) needs {
     g.sync()
     for s in 0..2 { heads(mut g, c, parts[s], sides[s].nq, sides[s].nk)? }
     g.sync()
+    g.hand_in(c.rows * 3 * DIM * DIM)?
     attend(mut g, c, Part { at: 0, m: c.rows }, DIM)?
     g.sync()
+    g.hand_in(c.rows * c.rows * 2 * DIM)?
     requant(mut g, c, Part { at: 0, m: c.rows }, DIM)?
     g.sync()
     for s in 0..2 { layer(mut g, "mm8_add", c, parts[s], sides[s].out, DIM, DIM, DIM, [c.row(parts[s].at), c.shift(6 * s + 2)])? }
     g.sync()
+    g.hand_in(c.rows * DIM * DIM)?
     for s in 0..2 { prep(mut g, c, parts[s], 6 * s + 3)? }
     g.sync()
     for s in 0..2 { layer(mut g, "mm8_gate", c, parts[s], sides[s].up, MLP, DIM, MLP, [c.mix.skip(parts[s].at * MLP * 2)])? }
     g.sync()
+    g.hand_in(c.rows * DIM * 2 * MLP)?
     requant(mut g, c, Part { at: 0, m: c.rows }, MLP)?
     g.sync()
     for s in 0..2 { layer(mut g, "mm8_add", c, parts[s], sides[s].down, DIM, MLP, DIM, [c.row(parts[s].at), c.shift(6 * s + 5)])? }
     g.sync()
+    g.hand_in(c.rows * DIM * MLP)?
 }
 
 pub fn Transformer.single(t: Transformer, mut g: Gpu, c: Canvas, i: u64) needs { Mtl } fails { Trouble } {
@@ -182,12 +187,15 @@ pub fn Transformer.single(t: Transformer, mut g: Gpu, c: Canvas, i: u64) needs {
     g.sync()
     heads(mut g, c, all, b.nq, b.nk)?
     g.sync()
+    g.hand_in(c.rows * DIM * (3 * DIM + 2 * MLP))?
     attend(mut g, c, all, wide)?
     g.sync()
+    g.hand_in(c.rows * c.rows * 2 * DIM)?
     requant(mut g, c, all, wide)?
     g.sync()
     layer(mut g, "mm8_add", c, all, b.out, DIM, wide, DIM, [c.x, c.shift(14)])?
     g.sync()
+    g.hand_in(c.rows * DIM * wide)?
 }
 
 /// The last layer: which way each latent should move, into `c.flow`.

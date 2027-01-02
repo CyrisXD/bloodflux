@@ -62,6 +62,8 @@ pub shareable extern service Mtl {
     @objc("precomposedStringWithCanonicalMapping") fn composed(s: Obj) -> Obj
     @objc("localizedDescription") fn describe(e: Obj) -> Obj
 
+    @objc("recommendedMaxWorkingSetSize") fn working_set(d: Obj) -> u64
+    @objc("currentAllocatedSize") fn allocated(d: Obj) -> u64
     @objc("newCommandQueue") fn new_queue(d: Obj) -> Obj
     @objc("newBufferWithLength:options:") fn new_buffer(d: Obj, len: u64, options: u64) -> Option<Obj>
     @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
@@ -102,6 +104,11 @@ pub struct Gpu {
     lib: Obj
     pipes: Map<str, Obj>
     open: Option<Open>
+    /// The GPU's seconds for work that was handed in and that `finish` has not told of yet.
+    gone: f64 = 0.0
+    /// About how many products are in the open work, and the seconds one takes: at first a guess for a slow GPU.
+    work: f64 = 0.0
+    pace: f64 = 2.0e-12
     /// Seconds per kernel. With `timed`, every call runs alone, so the total is slower than usual.
     spent: Map<str, f64>
     timed: bool = false
@@ -109,6 +116,8 @@ pub struct Gpu {
 
 const ARGS_BYTES: u64 = 48
 const ARGS_SLOT: u64 = 10
+/// Seconds of work that are worth handing in by themselves.
+const MOMENT: f64 = 0.25
 
 priv fn ns(s: str) -> Obj needs { Mtl } fails { Trouble } {
     provide { std.mem.Arena } {
@@ -122,15 +131,23 @@ priv fn told(err: [u64; 1]) -> str needs { Mtl } {
     Mtl.utf8(Mtl.describe(Obj { raw: err[0] })).to_str() ?? "unknown Metal error"
 }
 
+/// Compiles `source` as this version of Metal, or says why that does not work.
+priv fn library(dev: Obj, source: str, version: u64) -> Result<Obj, str> needs { Mtl } fails { Trouble } {
+    let options = Mtl.new_options(Mtl.options_class())
+    Mtl.set_language(options, version)
+    let err: [u64; 1] = [0]
+    match Mtl.new_library(dev, ns(source)?, options, mut err) { .Some(l) => .Ok(l), .None => .Err(told(err)) }
+}
+
 pub fn Gpu.open(source: str) -> Gpu needs { Mtl } fails { Trouble } {
     let .Some(dev) = Mtl.default_device() else { fail Trouble { why: "this Mac has no Metal GPU" } }
     let pool = Mtl.pool_push()
     defer Mtl.pool_pop(pool)
-    let options = Mtl.new_options(Mtl.options_class())
-    // Metal 4.0, the first version with matrix hardware.
-    Mtl.set_language(options, 0x40000)
-    let err: [u64; 1] = [0]
-    let .Some(lib) = Mtl.new_library(dev, ns(source)?, options, mut err) else { fail Trouble { why: told(err) } }
+    // Metal 4.0, the first version with matrix hardware, needs macOS 26.
+    let new = library(dev, "", 0x40000)? is .Ok(_)
+    let (rest, version) = if new { (MATRIX_NEW, 0x40000u64) } else { ("$PLAIN_LAYERS8$PLAIN_ATTENTION$PLAIN_LAYERS16$PLAIN_CONV", 0x30001u64) }
+    let lib = library(dev, if source.is_empty() { "" } else { "$source$rest" }, version)?
+    let lib = match lib { .Ok(l) => l, .Err(why) => fail Trouble { why } }
     Gpu { dev, queue: Mtl.new_queue(dev), lib, pipes: Map.new(), open: .None, spent: Map.new() }
 }
 
@@ -143,11 +160,28 @@ priv fn Gpu.pipe(mut g: Gpu, name: str) -> Obj needs { Mtl } fails { Trouble } {
     p
 }
 
+/// Bytes this Mac's GPU can use well at one time, all programs together; 0 without a GPU.
+pub fn gpu_room() -> u64 needs { Mtl } {
+    let .Some(dev) = Mtl.default_device() else { return 0 }
+    defer Mtl.release(dev)
+    Mtl.working_set(dev)
+}
+
 /// `bytes` of fresh GPU memory, all zero.
 pub fn Gpu.alloc(g: Gpu, bytes: u64) -> Buf needs { Mtl } fails { Trouble } {
     let .Some(obj) = Mtl.new_buffer(g.dev, std.num.max(bytes, 16), 0) else { fail Trouble { why: "no GPU memory left for $bytes bytes" } }
     Buf { obj }
 }
+
+/// Fresh GPU memory for each of `sizes`, in bytes: all of it, or none if one does not fit.
+pub fn Gpu.alloc_all(g: Gpu, sizes: [u64]) -> Vec<Buf> needs { Mtl } fails { Trouble } {
+    let out: Vec<Buf> = []
+    errdefer g.free_all(out)
+    for n in sizes { out.push(g.alloc(n)?) }
+    out
+}
+
+pub fn Gpu.free_all(g: Gpu, bufs: [Buf]) needs { Mtl } { for b in bufs { g.free(b) } }
 
 /// Gives back memory from `alloc`; the GPU must be done with it.
 pub fn Gpu.free(_g: Gpu, b: Buf) needs { Mtl } { Mtl.release(b.obj) }
@@ -216,7 +250,8 @@ pub fn Gpu.run(mut g: Gpu, name: str, bufs: [Buf], a: Args, gx: u64, gy: u64, gz
     Mtl.set_args(o.enc, a, ARGS_BYTES, ARGS_SLOT)
     Mtl.dispatch(o.enc, Size { w: gx, h: gy, d: gz }, Size { w: threads, h: 1, d: 1 })
     if g.timed {
-        let more = g.finish()?
+        let more = g.submit()?
+        g.gone += more
         g.spent.insert(name.clone(), (g.spent.lookup(name) ?? 0.0) + more)
     }
 }
@@ -228,16 +263,48 @@ pub fn Gpu.sync(g: Gpu) needs { Mtl } {
 
 /// Drops the work written down so far.
 pub fn Gpu.forget(mut g: Gpu) needs { Mtl } {
+    g.gone = 0.0
+    g.work = 0.0
     let .Some(o) = g.open else { return }
     g.open = .None
     Mtl.end_encoding(o.enc)
     Mtl.pool_pop(o.pool)
 }
 
-/// Sends the written work to the GPU, waits for it and returns the GPU's seconds.
+/// Sends the written work to the GPU, waits for it and returns the GPU's seconds, with those of
+/// everything handed in since the last time.
 pub fn Gpu.finish(mut g: Gpu) -> f64 needs { Mtl } fails { Trouble } {
+    let last = g.submit()?
+    std.mem.replace(mut g.gone, 0.0) + last
+}
+
+/// A place where the written work may be cut in two: if it will take the GPU longer than a moment, sends it
+/// and waits for it. macOS stops work that runs for too long, and the screen stands still meanwhile. `work` is
+/// about how many products of two numbers were written down since the last such place. Waiting costs about
+/// 0.4 ms, which a fast GPU would feel after every layer, so how often it happens goes by how fast this one
+/// turned out to be.
+///
+/// What comes next may count on what came before, as after `sync`. Not for use between `Weights.lend` and
+/// `Weights.flush`: the written work needs tensors that are not read yet.
+pub fn Gpu.hand_in(mut g: Gpu, work: u64) needs { Mtl } fails { Trouble } {
+    if g.open is .None { g.work = 0.0; return }
+    g.work += work.to_f64()
+    let all = g.work
+    if all * g.pace < MOMENT { return }
+    let more = g.submit()?
+    g.gone += more
+    g.pace = next_pace(g.pace, more, all)
+}
+
+/// Seconds to expect for a product after `work` of them took `seconds`. Some kinds of work are slower than
+/// others, so a fast one only counts for so much.
+fn next_pace(pace: f64, seconds: f64, work: f64) -> f64 { std.num.max(seconds / work, pace / 2.0) }
+
+/// Sends the open work, if any, waits, and returns the GPU's seconds for just that.
+priv fn Gpu.submit(mut g: Gpu) -> f64 needs { Mtl } fails { Trouble } {
     let .Some(o) = g.open else { return 0.0 }
     g.open = .None
+    g.work = 0.0
     Mtl.end_encoding(o.enc)
     Mtl.commit(o.cb)
     Mtl.wait(o.cb)
@@ -247,7 +314,10 @@ pub fn Gpu.finish(mut g: Gpu) -> f64 needs { Mtl } fails { Trouble } {
         .None => .None
     }
     Mtl.pool_pop(o.pool)
-    if bad is .Some(why) { fail Trouble { why: why.clone() } }
+    if bad is .Some(why) {
+        g.gone = 0.0
+        fail Trouble { why: why.clone() }
+    }
     spent
 }
 

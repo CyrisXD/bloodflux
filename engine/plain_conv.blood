@@ -1,0 +1,126 @@
+/// The decoder's convolutions: `conv`, `conv_add`, `conv1` and `conv1_add`, in Metal 3 for macOS 15.
+/// They use the matrix product of `plain_layers16.blood`.
+namespace bloodflux
+
+const PLAIN_CONV: str = r##"
+// ---------------------------------------------------------------- convolutions
+
+// Writes the sums plus the bias, and with ADD plus `more`, which may be the same memory as `out`.
+#define PC_STORE PF_EACH(s, rows, cols, int at = r * n + c; v += float(bias[c]); if (ADD) v += float(more[at]); out[at] = half(v))
+
+// 3 x 3 convolution of a framed picture by Winograd's short filters F(2 x 2, 3 x 3) (Lavin and Gray, 2015): 16 products
+// make 4 pixels instead of 36. Lines y and y + 1 go together: the groups of the even line make outputs 0 to 31 of both,
+// those of the odd line 32 to 63. A last line without a partner makes all its outputs itself. k is a multiple of 16.
+// The factors are 32-bit too: in half ones the added numbers lose too much. One group's 16 KB of threadgroup memory is
+// the most at which the M4 still runs enough groups side by side; F(4,3) needs fewer products but more room, and was slower.
+constant constexpr int PC_K = 16;
+
+inline float4 pc_four(device const half* w) { return float4(w[0], w[1], w[2], w[3]); }
+
+template <bool ADD>
+kernel void pc_conv(device const half* a [[buffer(0)]], device const half* w [[buffer(1)]], device const bfloat* bias [[buffer(2)]], device half* out [[buffer(3)]], device const half* more [[buffer(4)]], ARGS,
+                    uint3 g [[threadgroup_position_in_grid]], PF_THREAD) {
+    // The staged input and weights, [point along x][tile or output][k]; then the products, [point][tile][output].
+    alignas(16) threadgroup float ta[2 * 4 * 32 * PC_K];
+    threadgroup float* tw = ta + 4 * 32 * PC_K;
+    threadgroup const float* made = ta;
+    constexpr int ROW = 32 * PC_K / 4;
+    int k = p.k, n = p.n, wide = p.w + 2, left = g.y * 64, y = g.z & ~1u, shift = n * k;
+    bool pair = y + 1 < int(p.h);
+    a += long(y * wide + left) * k;
+    int end = wide - left;
+    for (int part = pair ? g.z & 1 : 0; part < (pair ? int(g.z & 1) + 1 : 2); part++) {
+        int col = g.x * 64 + part * 32, cols = n - col;
+        if (cols <= 0) break;
+        // This thread's sums: 8 pairs of a tile and an output, 2 pixels each, for both lines.
+        float2 line0[8], line1[8];
+        UNROLL for (int i = 0; i < 8; i++) { line0[i] = 0; line1[i] = 0; }
+        for (int u = 0; u < (pair ? 4 : 3); u++) {
+            // The two lines of this point, and the sign of the second.
+            device const half* a0 = a + (u == 0 ? 0 : u == 2 ? 2 : 1) * wide * k;
+            device const half* a1 = a + (u == 3 ? 3 : u == 2 ? 1 : 2) * wide * k;
+            float sign = u == 1 ? 1 : -1;
+            pf_sums s;
+            pf_clear(s);
+            for (int x = 0; x < k; x += PC_K) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                int to = t >> 2, c = (t & 3) * 4;
+                {
+                    float4 v[4];
+                    UNROLL for (int i = 0; i < 4; i++) {
+                        int at = to * 2 + i;
+                        v[i] = at < end ? pc_four(a0 + at * k + x + c) + sign * pc_four(a1 + at * k + x + c) : float4(0);
+                    }
+                    threadgroup float4* o = (threadgroup float4*)(ta + to * PC_K + c);
+                    o[0] = v[0] - v[2]; o[ROW] = v[1] + v[2]; o[2 * ROW] = v[2] - v[1]; o[3 * ROW] = v[1] - v[3];
+                }
+                {
+                    float4 v[3];
+                    UNROLL for (int i = 0; i < 3; i++) v[i] = 0;
+                    if (to < cols) {
+                        device const half* from = w + (col + to) * k + x + c;
+                        UNROLL for (int i = 0; i < 3; i++) {
+                            if (u == 0) v[i] = pc_four(from + i * shift);
+                            else if (u == 3) v[i] = pc_four(from + (6 + i) * shift);
+                            else v[i] = 0.5f * (pc_four(from + i * shift) + sign * pc_four(from + (3 + i) * shift) + pc_four(from + (6 + i) * shift));
+                        }
+                    }
+                    threadgroup float4* o = (threadgroup float4*)(tw + to * PC_K + c);
+                    float4 b = v[0] + v[2];
+                    o[0] = v[0]; o[ROW] = 0.5f * (b + v[1]); o[2 * ROW] = 0.5f * (b - v[1]); o[3 * ROW] = v[2];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                // Each simdgroup multiplies one of the four points along x.
+                UNROLL for (int z = 0; z < PC_K; z += 8) {
+                    simdgroup_float8x8 A[4], W[4];
+                    UNROLL for (int i = 0; i < 4; i++) {
+                        simdgroup_load(A[i], ta + (sg * 32 + i * 8) * PC_K + z, PC_K);
+                        simdgroup_load(W[i], tw + (sg * 32 + i * 8) * PC_K + z, PC_K, ulong2(0), true);
+                    }
+                    UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(s[i][j], A[i], W[j], s[i][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 4; j++) simdgroup_store(s[i][j], ta + (sg * 32 + i * 8) * 32 + j * 8, 32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (int i = 0; i < 8; i++) {
+                float m[4];
+                UNROLL for (int j = 0; j < 4; j++) m[j] = made[j * 1024 + i * 128 + t];
+                float2 v = float2(m[0] + m[1] + m[2], m[1] - m[2] - m[3]);
+                if (u < 3) line0[i] += v;
+                if (u > 0) line1[i] += u == 1 ? v : -v;
+            }
+        }
+        UNROLL for (int i = 0; i < 8; i++) {
+            int at = i * 128 + t, c = at & 31, tile = at >> 5;
+            if (c >= cols) continue;
+            float b = float(bias[col + c]);
+            UNROLL for (int j = 0; j < 2; j++) {
+                int px = left + tile * 2 + j;
+                if (px >= int(p.w)) continue;
+                long to = long(y * int(p.w) + px) * n + col + c;
+                out[to] = half(line0[i][j] + b + (ADD ? float(more[to]) : 0.0f));
+                if (pair) { to += int(p.w) * n; out[to] = half(line1[i][j] + b + (ADD ? float(more[to]) : 0.0f)); }
+            }
+        }
+    }
+}
+template [[host_name("conv")]] kernel void pc_conv<false>(device const half*, device const half*, device const bfloat*, device half*, device const half*, ARGS, uint3, ushort, ushort, ushort);
+template [[host_name("conv_add")]] kernel void pc_conv<true>(device const half*, device const half*, device const bfloat*, device half*, device const half*, ARGS, uint3, ushort, ushort, ushort);
+
+// Every pixel times one matrix, plus bias.
+template <bool ADD>
+kernel void pc_conv1(device const half* a [[buffer(0)]], device const half* w [[buffer(1)]], device const bfloat* bias [[buffer(2)]], device half* out [[buffer(3)]], device const half* more [[buffer(4)]], ARGS, PF_GROUP) {
+    PF_AT;
+    int n = p.n;
+    PF_TILES(half, half);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_ROWS>(s, a, w + long(col) * k, k, 0, rows, cols, ta, tw, t, sg);
+    bias += col; out += long(row) * n + col;
+    if (ADD) more += long(row) * n + col;
+    PC_STORE
+}
+template [[host_name("conv1")]] kernel void pc_conv1<false>(device const half*, device const half*, device const bfloat*, device half*, device const half*, ARGS, uint2, ushort, ushort, ushort);
+template [[host_name("conv1_add")]] kernel void pc_conv1<true>(device const half*, device const half*, device const bfloat*, device half*, device const half*, ARGS, uint2, ushort, ushort, ushort);
+"##

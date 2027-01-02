@@ -167,8 +167,10 @@ pub fn run_blocks(mut g: Gpu, c: Canvas, blocks: [Block], p: Part, shift: Option
         g.sync()
         heads(mut g, c, p, b.nq, b.nk)?
         g.sync()
+        g.hand_in(p.m * 3 * Z_DIM * Z_DIM)?
         attend(mut g, c, p, Z_DIM)?
         g.sync()
+        g.hand_in(p.m * p.m * 2 * Z_DIM)?
         requant(mut g, c, p, Z_DIM)?
         g.sync()
         layer(mut g, "mm8", c, p, b.out, Z_DIM, Z_DIM, Z_DIM, [result])?
@@ -177,10 +179,12 @@ pub fn run_blocks(mut g: Gpu, c: Canvas, blocks: [Block], p: Part, shift: Option
         g.sync()
         layer(mut g, "mm8_gate", c, p, b.up, Z_MLP, Z_DIM, Z_MLP, [c.mix.skip(p.at * Z_MLP * 2)])?
         g.sync()
+        g.hand_in(p.m * Z_DIM * (Z_DIM + 2 * Z_MLP))?
         requant(mut g, c, p, Z_MLP)?
         g.sync()
         layer(mut g, "mm8", c, p, b.down, Z_DIM, Z_MLP, Z_DIM, [result])?
         g.sync()
+        g.hand_in(p.m * Z_DIM * Z_MLP)?
         if i + 1 < blocks.len() {
             let gain = match shift { .Some(at) => c.shift(at + 4 * i + 4), .None => ones }
             g.run("join", [x, result, b.n[3], s[3], blocks[i + 1].n[0], gain, packed, scale], .{}, p.m, 1, 1, 32)?

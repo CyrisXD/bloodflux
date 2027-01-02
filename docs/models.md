@@ -2,7 +2,7 @@
 
 | | made by | license | steps | download | memory while painting |
 |---|---|---|---|---|---|
-| [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | Black Forest Labs | Apache 2.0 | 4 | 16.0 GB | 13 GB |
+| [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | Black Forest Labs | Apache 2.0 | 4 | 16.0 GB | 13 GB, or [6.5 GB on a small Mac](memory-16gb.md) |
 | [Z-Image Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) | Tongyi, Alibaba | Apache 2.0 | 8 | 32.8 GB | 17 GB |
 
 ## Downloads

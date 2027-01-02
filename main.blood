@@ -4,7 +4,7 @@ namespace bloodflux
 /// Paints a picture from a description, on this Mac's GPU.
 @derive(cli.Command)
 struct Options {
-    /// What to paint; without it, one description per line is read from standard input
+    /// What to paint; without it, one description per line is read from standard input (with --memory lean, those that came in together are painted together)
     @cli.Command(positional: true)
     prompt: Option<str>
     /// Where to save the picture; with several, they get numbers
@@ -26,6 +26,9 @@ struct Options {
     steps: Option<u64>
     /// Get the model from Hugging Face first, if it is not on this Mac; without a prompt, only that
     download: bool = false
+    /// full keeps the whole model loaded; lean has one part of it in memory at a time, half as much; by default what fits this Mac
+    @cli.Command(value_name: "lean|full")
+    memory: Option<str>
     /// Folder of the model; by default, where Hugging Face's tools keep it
     @cli.Command(value_name: "DIR")
     folder: Option<str>
@@ -48,10 +51,15 @@ pub fn short(x: f64) -> str {
 priv fn paint(mut p: Painter, prompt: str, seed: u64, steps: u64, path: str) needs { Mtl, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
     let from = seconds()
     let (picture, t) = p.paint(prompt, seed, steps)?
+    save(picture, t, seconds() - from, path)?
+}
+
+/// Writes the picture to `path` and says what it took, `whole` seconds in all.
+priv fn save(picture: image.Image, t: Times, whole: f64, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
     let done = seconds()
     let png = image.png_encode(picture) catch { _ => fail Trouble { why: "the picture cannot be saved as PNG" } }
     std.sys.Fs.write_atomic(path, png)?
-    std.sys.Stdio.eprintln("$path: ${short(done - from)} s (text ${short(t.read)}, drawing ${short(t.draw)}, decoding ${short(t.decode)}), saved in ${short(seconds() - done)} s")
+    std.sys.Stdio.eprintln("$path: ${short(whole)} s (text ${short(t.read)}, drawing ${short(t.draw)}, decoding ${short(t.decode)}), saved in ${short(seconds() - done)} s")
 }
 
 /// Downloads `model` and says how far it is.
@@ -77,6 +85,54 @@ priv fn place(o: Options, model: Model) -> Place needs { std.sys.Host, Unix, std
     fail Trouble { why: "${model.name()} is not on this Mac; add --download to ${if left.bytes == 0 { "finish it" } else { "get it (${gigabytes(left.bytes)})" }}" }
 }
 
+/// Takes the next line that is not blank, if all of it is there.
+priv fn next_line(mut left: std.bytes.Bytes) -> Option<str> {
+    while std.bytes.find_byte_opt(left, '\n') is .Some(end) {
+        let line = left.to_str_range(0, end) ?? ""
+        left.consume(end + 1)
+        if !line.trim().is_empty() { return .Some(line.trim().clone()) }
+    }
+    .None
+}
+
+/// The lines of standard input that are not blank and have come in so far: waits for at least one, unless
+/// the input has `ended`. Empty only at the end.
+fn lines_so_far(mut left: std.bytes.Bytes, mut ended: bool) -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    while out.is_empty() && !ended {
+        let more = std.sys.Stdio.read_in(mut left)?
+        // The last line may lack its line break.
+        if more == 0 {
+            ended = true
+            if !left.is_empty() { left.push_byte('\n') }
+        }
+        while next_line(mut left) is .Some(line) { out.push(line) }
+    }
+    out
+}
+
+/// Paints `prompts` with only the text model in memory, and then only what paints. `n` counts the pictures.
+priv fn paint_lean(mut g: Gpu, o: Options, model: Model, at: Place, steps: u64, out: str, prompts: [str], mut n: u64) needs { std.sys.Host, Mtl, Disk, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    let done: u64 = 0
+    while done < prompts.len() {
+        let from = seconds()
+        let words = read_all(mut g, model, at, prompts[done..std.num.min(done + PROMPTS_AT_ONCE, prompts.len())])?
+        defer free_words(g, words)
+        done += words.len()
+        let read = seconds()
+        let brush = Brush.open(mut g, model, at, o.width, o.height)?
+        defer brush.close(mut g)
+        std.sys.Stdio.eprintln("text model loaded, used and freed in ${short(read - from)} s, drawing model loaded in ${short(seconds() - read)} s")
+        for w in words {
+            n += 1
+            let from = seconds()
+            let (picture, t) = brush.paint(mut g, w, o.seed, steps)?
+            let whole = seconds() - from + w.seconds
+            if o.prompt is .Some(_) { save(picture, t, whole, out)? } else { save(picture, t, whole, numbered(out, n))? }
+        }
+    }
+}
+
 priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
     if o.width % 16 != 0 || o.height % 16 != 0 || o.width == 0 || o.height == 0 { fail Trouble { why: "width and height must be multiples of 16" } }
     let word = o.model.clone() ?? "klein"
@@ -88,8 +144,26 @@ priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks 
     if steps == 0 { fail Trouble { why: "at least one step is needed" } }
     if o.download && o.folder is .Some(_) { fail Trouble { why: "--download puts models where Hugging Face's tools do; leave out --folder" } }
     let out = o.out.clone() ?? "picture.png"
+    let room = gpu_room()
+    let lean = is_lean(o.memory, model, room)?
     let at = place(o, model)?
     if o.download && o.prompt is .None { std.sys.Stdio.eprintln("${model.name()} is ready"); return }
+    if lean {
+        let why = if o.memory is .Some(_) { "as asked" } else { "as the GPU of this Mac has room for ${gigabytes(room)}; --memory full loads all of it" }
+        std.sys.Stdio.eprintln("lean: one part of the model in memory at a time, $why")
+        let g = Gpu.open(KERNELS)?
+        let n: u64 = 0
+        if o.prompt is .Some(p) { paint_lean(mut g, o, model, at, steps, out, [p.clone()], mut n)?; return }
+        // Each model is loaded once for all the lines that have come in, so lines that come one by one cost a
+        // load each, and lines that come together share one.
+        let (left, ended) = (std.bytes.Bytes.new(), false)
+        loop {
+            let prompts = lines_so_far(mut left, mut ended)?
+            if prompts.is_empty() { break }
+            paint_lean(mut g, o, model, at, steps, out, prompts, mut n)?
+        }
+        return
+    }
     let from = seconds()
     let p = Painter.open(model, at, o.width, o.height)?
     std.sys.Stdio.eprintln("model loaded in ${short(seconds() - from)} s")
@@ -99,12 +173,9 @@ priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks 
         let more = std.sys.Stdio.read_in(mut left)?
         // The last line may lack its line break.
         if more == 0 && !left.is_empty() { left.push_byte('\n') }
-        while std.bytes.find_byte_opt(left, '\n') is .Some(end) {
-            let line = left.to_str_range(0, end) ?? ""
-            left.consume(end + 1)
-            if line.trim().is_empty() { continue }
+        while next_line(mut left) is .Some(line) {
             n += 1
-            paint(mut p, line.trim(), o.seed, steps, numbered(out, n))?
+            paint(mut p, line, o.seed, steps, numbered(out, n))?
         }
         if more == 0 { break }
     }

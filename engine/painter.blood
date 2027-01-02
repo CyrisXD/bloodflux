@@ -51,25 +51,27 @@ pub fn Kit.open(mut g: Gpu, model: Model, folder: str) -> Kit needs { Mtl, Disk,
 /// Gives back the memory; the GPU must be done with it.
 pub fn Kit.close(k: Kit, g: Gpu) needs { Mtl } { for b in k.memory { g.free(b) } }
 
+/// Loads the first `layers` layers of the text model. Also returns the memory it takes, to free one day.
+priv fn open_reader(mut g: Gpu, at: Place, layers: u64) -> (Reader, Vec<Buf>) needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let ws = Weights.new()
+    errdefer ws.drop(mut g)
+    ws.add_text(at)?
+    let reader = Reader.open(g, mut ws, layers)?
+    (reader, ws.close(mut g)?)
+}
+
 /// Loads `model`, which is `at` this place, for pictures of `w` by `h` pixels (multiples of 16).
 pub fn Painter.open(model: Model, at: Place, w: u64, h: u64) -> Painter needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } requires w % 16 == 0 && h % 16 == 0 {
     let g = Gpu.open(KERNELS)?
     let kit = Kit.open(mut g, model, at.folder)?
     errdefer kit.close(g)
-    let ws = Weights.new()
-    errdefer ws.drop(mut g)
-    ws.add_text(at)?
-    let reader = Reader.open(g, mut ws, model.depth())?
-    let _ = ws.close(mut g)?
-    Painter {
-        tokenizer: Tokenizer.open("${at.folder}/tokenizer")?
-        reader
-        model
-        canvas: kit.net.canvas(g, w / 16, h / 16)?
-        easel: Easel.open(g, w / 16, h / 16)?
-        kit
-        gpu: move g
-    }
+    let (reader, memory) = open_reader(mut g, at, model.depth())?
+    errdefer g.free_all(memory)
+    let tokenizer = Tokenizer.open("${at.folder}/tokenizer")?
+    let canvas = kit.net.canvas(g, w / 16, h / 16)?
+    errdefer canvas.close(g)
+    let easel = Easel.open(g, w / 16, h / 16)?
+    Painter { tokenizer, reader, model, canvas, easel, kit, gpu: move g }
 }
 
 /// Paints with `model` from now on. If that does not work out, the old one stays.
@@ -128,37 +130,67 @@ pub fn Painter.resize(mut p: Painter, w: u64, h: u64) needs { Mtl } fails { Trou
     p.easel = easel
 }
 
+/// Writes down the reading of `prompt`. Returns where the result will be, its rows, and how many of them are the prompt's.
+priv fn Reader.take(r: Reader, mut g: Gpu, t: Tokenizer, prompt: str, model: Model) -> (Buf, u64, u64) needs { Mtl } fails { Trouble } {
+    // What a failure leaves half written must not run later, when the memory may be gone.
+    errdefer g.forget()
+    let (ids, real) = t.prompt(compose(prompt), model)
+    // Z-Image does not use the rows after the prompt, so they are left out.
+    let (to, rows) = match model { .Klein => (r.out, TEXT), .ZImage => (r.x, up(real, 64) * 64) }
+    r.read(mut g, ids, real, rows, model.depth())?
+    (to, rows, real)
+}
+
+/// Takes in what the text model made of a prompt, and lays down the noise that the picture comes out of.
+/// `read` is the GPU's seconds for the reading, if they are not among those that `g` still has to tell.
+priv fn Kit.start(k: Kit, mut g: Gpu, mut c: Canvas, model: Model, text: Buf, real: u64, read: f64, seed: u64, steps: u64) -> Sketch needs { Mtl } fails { Trouble } requires steps > 0 {
+    errdefer g.forget()
+    let tokens = c.w * c.h
+    let start = Args { w: c.w.to_u32(), h: c.h.to_u32(), seed_high: (seed >> 32).to_u32(), seed_low: (seed & 0xFFFFFFFF).to_u32() }
+    match k.net {
+        .Klein { net } => {
+            net.read_text(mut g, c, text)?
+            g.run("noise", [c.latents], Args { m: (tokens * LATENT).to_u32(), k: LATENT.to_u32(), ..start }, up(tokens * LATENT / 2, 32), 1, 1, 32)?
+        }
+        .ZImage { net } => {
+            net.read_text(mut g, mut c, text, real)?
+            g.run("noise_z", [c.latents], Args { m: (tokens * Z_LATENT).to_u32(), ..start }, up(tokens * Z_LATENT / 2, 32), 1, 1, 32)?
+        }
+    }
+    Sketch { levels: model.levels(steps, tokens), times: Times { read: read + g.finish()?, draw: 0.0, decode: 0.0 } }
+}
+
+/// Takes one more step away from the noise.
+priv fn Kit.step(k: Kit, mut g: Gpu, c: Canvas, mut s: Sketch) needs { Mtl } fails { Trouble } requires !s.done() {
+    errdefer g.forget()
+    let (from, to) = (s.levels[s.next], s.levels[s.next + 1])
+    match k.net {
+        .Klein { net } => net.step(mut g, c, from, to)?
+        .ZImage { net } => net.step(mut g, c, from, to)?
+    }
+    s.times.draw += g.finish()?
+    s.next += 1
+}
+
+/// Turns the finished sketch on `c` into a picture.
+priv fn Kit.develop(k: Kit, mut g: Gpu, c: Canvas, e: Easel, mut s: Sketch) -> image.Image needs { Mtl } fails { Trouble } {
+    errdefer g.forget()
+    let (w, h) = (16 * c.w, 16 * c.h)
+    k.decoder.run(mut g, e, c.latents)?
+    s.times.decode += g.finish()?
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: g.read(e.pixels, w * h * 4) }
+}
+
 /// Reads `prompt` and lays down the noise that the picture comes out of. The same seed gives the
 /// same picture.
 pub fn Painter.start(mut p: Painter, prompt: str, seed: u64, steps: u64) -> Sketch needs { Mtl } fails { Trouble } requires steps > 0 {
-    let (ids, real) = p.tokenizer.prompt(compose(prompt), p.model)
-    let tokens = p.canvas.w * p.canvas.h
-    let start = Args { w: p.canvas.w.to_u32(), h: p.canvas.h.to_u32(), seed_high: (seed >> 32).to_u32(), seed_low: (seed & 0xFFFFFFFF).to_u32() }
-    match p.kit.net {
-        .Klein { net } => {
-            p.reader.read(mut p.gpu, ids, real, TEXT, p.model.depth())?
-            net.read_text(mut p.gpu, p.canvas, p.reader.out)?
-            p.gpu.run("noise", [p.canvas.latents], Args { m: (tokens * LATENT).to_u32(), k: LATENT.to_u32(), ..start }, up(tokens * LATENT / 2, 32), 1, 1, 32)?
-        }
-        .ZImage { net } => {
-            // The rows after the prompt are not used, so they are left out.
-            p.reader.read(mut p.gpu, ids, real, up(real, 64) * 64, p.model.depth())?
-            net.read_text(mut p.gpu, mut p.canvas, p.reader.x, real)?
-            p.gpu.run("noise_z", [p.canvas.latents], Args { m: (tokens * Z_LATENT).to_u32(), ..start }, up(tokens * Z_LATENT / 2, 32), 1, 1, 32)?
-        }
-    }
-    Sketch { levels: p.model.levels(steps, tokens), times: Times { read: p.gpu.finish()?, draw: 0.0, decode: 0.0 } }
+    let (text, _, real) = p.reader.take(mut p.gpu, p.tokenizer, prompt, p.model)?
+    p.kit.start(mut p.gpu, mut p.canvas, p.model, text, real, 0.0, seed, steps)?
 }
 
 /// Takes one more step away from the noise.
 pub fn Painter.step(mut p: Painter, mut s: Sketch) needs { Mtl } fails { Trouble } requires !s.done() {
-    let (from, to) = (s.levels[s.next], s.levels[s.next + 1])
-    match p.kit.net {
-        .Klein { net } => net.step(mut p.gpu, p.canvas, from, to)?
-        .ZImage { net } => net.step(mut p.gpu, p.canvas, from, to)?
-    }
-    s.times.draw += p.gpu.finish()?
-    s.next += 1
+    p.kit.step(mut p.gpu, p.canvas, mut s)?
 }
 
 /// What the picture will roughly look like, going by the step just taken; an eighth of its size.
@@ -178,10 +210,7 @@ pub fn Painter.glimpse(p: Painter, s: Sketch) -> image.Image needs { Mtl } {
 
 /// Turns the finished sketch into a picture.
 pub fn Painter.develop(mut p: Painter, mut s: Sketch) -> image.Image needs { Mtl } fails { Trouble } {
-    let (w, h) = (16 * p.canvas.w, 16 * p.canvas.h)
-    p.kit.decoder.run(mut p.gpu, p.easel, p.canvas.latents)?
-    s.times.decode += p.gpu.finish()?
-    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: p.gpu.read(p.easel.pixels, w * h * 4) }
+    p.kit.develop(mut p.gpu, p.canvas, p.easel, mut s)?
 }
 
 /// Paints `prompt` in one go.
@@ -189,5 +218,78 @@ pub fn Painter.paint(mut p: Painter, prompt: str, seed: u64, steps: u64) -> (ima
     let s = p.start(prompt, seed, steps)?
     while !s.done() { p.step(mut s)? }
     let picture = p.develop(mut s)?
+    (picture, s.times)
+}
+
+// The lean way, for Macs without room for a whole model: first the text model alone reads every prompt, then
+// the drawing model and the decoder paint them. Each step is the same as above, so the pictures are too.
+
+/// Below this much room for the GPU, `bloodflux` paints `model` the lean way by itself: what the whole model
+/// takes at 1024 x 1024, and a quarter more. Klein takes 12.9 GB and Z-Image 16.8. A Mac with 16 GB has 11.5,
+/// one with 24 GB about 17.
+fn lean_below(model: Model) -> u64 { match model { .Klein => 16_000_000_000, .ZImage => 21_000_000_000 } }
+/// Prompts that are read before the first of them is painted. What is kept of each takes 16 MB.
+pub const PROMPTS_AT_ONCE: u64 = 32
+
+/// Whether to paint `model` the lean way: as `word` says, or else by the `room` the GPU has.
+pub fn is_lean(word: Option<str>, model: Model, room: u64) -> bool fails { Trouble } {
+    let .Some(w) = word else { return room > 0 && room < lean_below(model) }
+    if w != "lean" && w != "full" { fail Trouble { why: "--memory is lean or full, not $w" } }
+    w == "lean"
+}
+
+/// What the text model made of a prompt: `real` rows of it are the prompt's. `seconds` is what it took the GPU.
+@derive(Copy)
+pub struct Words { rows: Buf, real: u64, seconds: f64 }
+
+/// Loads the text model of `model`, reads `prompts` and frees it again. The caller frees the results.
+pub fn read_all(mut g: Gpu, model: Model, at: Place, prompts: [str]) -> Vec<Words> needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let tokenizer = Tokenizer.open("${at.folder}/tokenizer")?
+    let (reader, memory) = open_reader(mut g, at, model.depth())?
+    defer g.free_all(memory)
+    let out: Vec<Words> = []
+    errdefer {
+        g.forget()
+        free_words(g, out)
+    }
+    for prompt in prompts {
+        let (text, rows, real) = reader.take(mut g, tokenizer, prompt, model)?
+        let n = rows * match model { .Klein => TEXT_DIM, .ZImage => WIDE }
+        out.push(Words { rows: g.alloc(n * 4)?, real, seconds: 0.0 })
+        let last = out.len() - 1
+        g.run("copy", [text, out[last].rows], .{}, n / 32, 1, 1, 32)?
+        out[last].seconds = g.finish()?
+    }
+    out
+}
+
+/// Gives back what `read_all` returned; the GPU must be done with it.
+pub fn free_words(g: Gpu, words: [Words]) needs { Mtl } { for w in words { g.free(w.rows) } }
+
+/// A model without its text model.
+pub struct Brush { model: Model, kit: Kit, canvas: Canvas }
+
+/// Loads what paints, for pictures of `w` by `h` pixels (multiples of 16).
+pub fn Brush.open(mut g: Gpu, model: Model, at: Place, w: u64, h: u64) -> Brush needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } requires w % 16 == 0 && h % 16 == 0 {
+    let kit = Kit.open(mut g, model, at.folder)?
+    errdefer kit.close(g)
+    let canvas = kit.net.canvas(g, w / 16, h / 16)?
+    Brush { model, kit, canvas }
+}
+
+/// Gives back all its memory, and drops what was still to be done with it.
+pub fn Brush.close(b: Brush, mut g: Gpu) needs { Mtl } {
+    g.forget()
+    b.canvas.close(g)
+    b.kit.close(g)
+}
+
+/// Paints what `words` says. The decoder's memory is there only while it decodes.
+pub fn Brush.paint(mut b: Brush, mut g: Gpu, words: Words, seed: u64, steps: u64) -> (image.Image, Times) needs { Mtl } fails { Trouble } requires steps > 0 {
+    let s = b.kit.start(mut g, mut b.canvas, b.model, words.rows, words.real, words.seconds, seed, steps)?
+    while !s.done() { b.kit.step(mut g, b.canvas, mut s)? }
+    let easel = Easel.open(g, b.canvas.w, b.canvas.h)?
+    defer easel.close(g)
+    let picture = b.kit.develop(mut g, b.canvas, easel, mut s)?
     (picture, s.times)
 }

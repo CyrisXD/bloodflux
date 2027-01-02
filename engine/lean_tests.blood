@@ -1,0 +1,262 @@
+/// Tests of painting with little memory and of handing work to the GPU in pieces. None needs a model.
+namespace bloodflux
+
+const MB: u64 = 1 << 20
+/// So much work that it is always handed in.
+const MUCH: u64 = 1 << 52
+
+/// Adds `b` to `a`, over and over, `times` times; hands in the work after each `every` of them.
+priv fn add_often(mut g: Gpu, a: Buf, b: Buf, n: u64, times: u64, every: u64) needs { Mtl } fails { Trouble } {
+    for i in 0..times {
+        g.run("step", [a, b], .{ x: 1.0 }, n / 32, 1, 1, 32)?
+        g.sync()
+        if (i + 1) % every == 0 { g.hand_in(MUCH)? }
+    }
+}
+
+test "lean: work handed in by pieces gives the same numbers and all of the seconds" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let n: u64 = 1 << 20
+        let b = g.floats(some(n, 1))?
+        let (whole, parts) = (g.alloc(n * 4)?, g.alloc(n * 4)?)
+        add_often(mut g, whole, b, n, 24, 100)?
+        assert g.gone == 0.0
+        let _ = g.finish()?
+        // Each piece counts on what the one before it left.
+        add_often(mut g, parts, b, n, 24, 5)?
+        let gone = g.gone
+        assert gone > 0.0 && g.open is .Some(_)
+        // Nothing may be lost or counted twice: the rest comes on top.
+        assert g.finish()? > gone
+        assert g.gone == 0.0 && g.finish()? == 0.0
+        assert g.read(whole, n * 4) == g.read(parts, n * 4)
+        // With nothing open there is nothing to do, and `sync` is harmless.
+        g.hand_in(MUCH)?
+        g.sync()
+        g.hand_in(MUCH)?
+        assert g.finish()? == 0.0
+        g.free_all([b, whole, parts])
+    }
+}
+
+test "lean: the seconds add up when every kernel is timed, and a failure leaves none behind" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let n: u64 = 1 << 16
+        let (a, b) = (g.alloc(n * 4)?, g.floats(Vec.filled(n, 1.0f32))?)
+        g.timed = true
+        add_often(mut g, a, b, n, 6, 2)?
+        let all = g.finish()?
+        let told = g.spent.lookup("step") ?? 0.0
+        assert all > 0.0 && std.f64.abs(all - told) < 1.0e-9
+        g.timed = false
+
+        add_often(mut g, a, b, n, 3, 2)?
+        let why = try { g.run("no such kernel", [a], .{}, 1, 1, 1, 32)?; "" } catch { Trouble { why } => why }
+        assert why == "no kernel named no such kernel"
+        assert g.gone > 0.0 && g.open is .Some(_)
+        g.forget()
+        assert g.gone == 0.0 && g.open is .None && g.finish()? == 0.0
+        // Two of the last three were handed in, the third was dropped.
+        g.run("step", [a, b], .{ x: 1.0 }, n / 32, 1, 1, 32)?
+        assert g.finish()? > 0.0
+        assert g.read_floats(a, 2) == [9.0, 9.0]
+        g.free_all([a, b])
+    }
+}
+
+test "lean: memory goes back as soon as it is freed" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let before = held(g)
+        let size = 256 * MB
+        let (a, b) = (g.alloc(size)?, g.alloc(64 * MB)?)
+        assert held(g) >= before + 320 * MB
+        // Used by pieces that were handed in, by the last one, and by work that is dropped.
+        for _ in 0..3 { g.run("copy", [b, a], .{}, 1024, 1, 1, 32)?; g.hand_in(MUCH)? }
+        g.run("copy", [b, a], .{}, 1024, 1, 1, 32)?
+        let _ = g.finish()?
+        g.free(a)
+        assert held(g) < before + 65 * MB
+        g.run("copy", [b, b.skip(MB)], .{}, 1024, 1, 1, 32)?
+        g.forget()
+        g.free(b)
+        assert held(g) < before + MB
+    }
+}
+
+test "lean: each round of a loop gives its memory back before the next, as rounds of prompts must" {
+    provide { Mtl } {
+        let g = Gpu.open("")?
+        let (before, n) = (held(g), 0u64)
+        while n < 3 {
+            assert held(g) < before + MB
+            let words = [Words { rows: g.alloc(64 * MB)?, real: 1, seconds: 0.0 }]
+            defer free_words(g, words)
+            n += 1
+        }
+        assert held(g) < before + MB
+    }
+}
+
+test "lean: the decoder's memory comes and goes, all of it or none" {
+    provide { Mtl } {
+        let g = Gpu.open("")?
+        let before = held(g)
+        let e = Easel.open(g, 16, 16)?
+        // Three pictures of 258 by 258 with 256 channels are most of it.
+        assert held(g) > before + 3 * 258 * 258 * 512
+        e.close(g)
+        assert held(g) < before + MB
+        let failed = try { let _ = g.alloc_all([64 * MB, 64 * MB, 1 << 50])?; false } catch { Trouble { .. } => true }
+        assert failed && held(g) < before + MB
+    }
+}
+
+test "lean: work is handed in when it is worth a moment, going by the speed so far" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let n: u64 = 1 << 20
+        let (a, b) = (g.alloc(n * 4)?, g.alloc(n * 4)?)
+        let guess = g.pace
+        let half = (MOMENT / guess * 0.6).to_u64()
+        add_often(mut g, a, b, n, 1, 2)?
+        g.hand_in(half)?
+        assert g.open is .Some(_) && g.gone == 0.0
+        g.hand_in(half)?
+        assert g.open is .None && g.gone > 0.0 && g.work == 0.0
+        // That was far quicker than the guess, so now it takes twice as much.
+        assert g.pace == guess / 2.0
+        add_often(mut g, a, b, n, 1, 2)?
+        g.hand_in(half)?
+        g.hand_in(half)?
+        assert g.open is .Some(_)
+        // What `finish` sends does not count for the next piece, nor what was dropped.
+        let _ = g.finish()?
+        assert g.work == 0.0
+        add_often(mut g, a, b, n, 1, 2)?
+        g.hand_in(half)?
+        g.forget()
+        assert g.work == 0.0
+        g.free_all([a, b])
+    }
+    // Slower than thought is believed at once, quicker only by halves.
+    assert next_pace(1.0e-12, 0.5, 1.0e11) == 5.0e-12
+    assert next_pace(1.0e-12, 0.08, 1.0e11) == 8.0e-13
+    assert next_pace(1.0e-12, 0.001, 1.0e11) == 5.0e-13
+}
+
+/// A model file with these 16-bit tensors. It is as long as it has to be, but takes no room on the disk.
+priv fn hollow(path: str, tensors: [(str, u64)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (head, at) = ("{", 0u64)
+    for (name, n) in tensors {
+        if at > 0 { head.push(",") }
+        head.push(r#"""#)
+        head.push(name)
+        head.push(r#"":{"dtype":"BF16","shape":["#)
+        head.push("$n")
+        head.push(r#"],"data_offsets":["#)
+        head.push("$at,${at + 2 * n}]}")
+        at += 2 * n
+    }
+    head.push("}")
+    let file = std.bytes.Bytes.new()
+    file.push_u64_le(head.len())
+    file.push_str(head)
+    let whole = file.len() + at
+    let how = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move how)
+    std.sys.Fs.write_all(how, file.view_of())?
+    std.sys.Fs.truncate(how, whole)?
+}
+
+test "lean: a model that loads only halfway leaves no memory behind" {
+    provide { std.sys.Host, Mtl, Disk, Unix, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodflux")?
+        defer std.r#test.TempDir.close(move dir) catch { std.sys.IoError { path, .. } => { let _ = dbg("left behind: $path") } }
+        for d in ["tokenizer", "transformer", "vae", "text_encoder"] { std.sys.Fs.make_dir_all(dir.join(d))? }
+        std.sys.write_text(dir.join("tokenizer/vocab.json"), TINY_VOCAB)?
+        std.sys.write_text(dir.join("tokenizer/tokenizer_config.json"), r##"{"added_tokens_decoder": {}}"##)?
+        // The text model ends after its table and the first norm, the drawing model in its shifts.
+        hollow(dir.join("text_encoder/model-00001-of-00002.safetensors"), [("model.embed_tokens.weight", WIDE * VOCAB), ("model.layers.0.input_layernorm.weight", WIDE)])?
+        hollow(dir.join("text_encoder/model-00002-of-00002.safetensors"), [("other", 4)])?
+        hollow(dir.join("transformer/diffusion_pytorch_model.safetensors"), [
+            ("x_embedder.weight", DIM * LATENT), ("context_embedder.weight", DIM * TEXT_DIM)
+            ("time_guidance_embed.timestep_embedder.linear_1.weight", DIM * 256), ("time_guidance_embed.timestep_embedder.linear_2.weight", DIM * DIM)
+            ("double_stream_modulation_img.linear.weight", 6 * DIM * DIM)
+        ])?
+        hollow(dir.join("vae/diffusion_pytorch_model.safetensors"), [("other", 4)])?
+        let at = Place { folder: dir.path().clone(), text: .Klein, text_folder: dir.path().clone() }
+        let g = Gpu.open("")?
+        let before = held(g)
+        let why = try { let _ = read_all(mut g, .Klein, at, ["a fox"])?; "" } catch { Trouble { why } => why }
+        assert why == "the model has no tensor model.layers.0.self_attn.q_proj.weight"
+        assert held(g) < before + MB
+        let why = try { let _ = Brush.open(mut g, .Klein, at, 256, 256)?; "" } catch { Trouble { why } => why }
+        assert why == "the model has no tensor double_stream_modulation_txt.linear.weight"
+        assert held(g) < before + MB
+        // The same through the command: lean reads the text first, full loads what paints first.
+        provide { std.sys.Stdio.Capture } {
+            for (memory, missing) in [("lean", "model.layers.0.self_attn.q_proj.weight"), ("full", "double_stream_modulation_txt.linear.weight")] {
+                std.sys.Stdio.CaptureControl.feed_text("a fox\na hare\n")
+                std.sys.Stdio.CaptureControl.clear_stderr()
+                let o = Options { prompt: .None, out: .None, model: .None, steps: .None, memory: .Some(memory.clone()), folder: .Some(dir.path().clone()) }
+                let why = try { work(o)?; "" } catch {
+                    Trouble { why } => why
+                    std.sys.IoError { path, .. } => path
+                }
+                assert why == "the model has no tensor $missing"
+                let lean = memory == "lean"
+                assert (std.sys.Stdio.CaptureControl.stdin_left() == 0) == lean
+                assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("lean: one part of the model in memory at a time, as asked") == lean
+            }
+        }
+        assert held(g) < before + MB
+    }
+}
+
+test "lean: chosen by the GPU's room, unless told" {
+    // What macOS says on Macs with 16, 24, 32 and 128 GB.
+    let (m16, m24, m32, m128) = (11_453_251_584u64, 17_179_869_184u64, 22_906_492_245u64, 115_448_725_504u64)
+    assert is_lean(.None, .Klein, m16)? && !is_lean(.None, .Klein, m24)? && !is_lean(.None, .Klein, m32)? && !is_lean(.None, .Klein, m128)?
+    // Z-Image takes more, so a Mac with 24 GB paints it the lean way too.
+    assert is_lean(.None, .ZImage, m16)? && is_lean(.None, .ZImage, m24)? && !is_lean(.None, .ZImage, m32)? && !is_lean(.None, .ZImage, m128)?
+    // No GPU at all is for `Gpu.open` to complain about.
+    assert !is_lean(.None, .Klein, 0)?
+    assert is_lean(.Some("lean"), .Klein, 115_448_725_504)? && !is_lean(.Some("full"), .ZImage, 11_453_251_584)?
+    let why = try { let _ = is_lean(.Some("small"), .Klein, 0)?; "" } catch { Trouble { why } => why }
+    assert why == "--memory is lean or full, not small"
+}
+
+test "lean: descriptions that came in together are taken together" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text("a red fox\n\n   \n  a blue é \r\nno line break")
+        let (left, ended) = (std.bytes.Bytes.new(), false)
+        assert lines_so_far(mut left, mut ended)? == ["a red fox", "a blue é"]
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 0 && !ended
+        // A last line without its line break waits for the end of the input.
+        assert lines_so_far(mut left, mut ended)? == ["no line break"]
+        assert lines_so_far(mut left, mut ended)?.is_empty()
+        assert ended
+    }
+}
+
+test "lean: this Mac says how much room its GPU has" {
+    provide { Mtl } {
+        let room = gpu_room()
+        assert room > 1 << 30
+        // Asking again must not use up the device.
+        assert gpu_room() == room
+        let _ = Gpu.open("")?
+    }
+}
+
+test "lean: the command line takes --memory" {
+    let o = cli.parse<Options>(["--memory", "lean", "a fox"])?
+    assert o.memory == .Some("lean") && o.prompt == .Some("a fox")
+    assert cli.parse<Options>(["a fox"])?.memory is .None
+}
+
+/// Bytes of GPU memory this program has now.
+priv fn held(g: Gpu) -> u64 needs { Mtl } { Mtl.allocated(g.dev) }

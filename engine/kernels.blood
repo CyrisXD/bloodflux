@@ -1,11 +1,9 @@
-/// The GPU programs, in Metal's own language. Blood compiles them when it starts.
+/// The GPU programs, in Metal's own language. Blood compiles them when it starts, together with the
+/// matrix products for this Mac: `MATRIX_NEW` on macOS 26, the `PLAIN_` ones before it.
 namespace bloodflux
 
 pub const KERNELS: str = r##"#include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
 using namespace metal;
-using namespace mpp::tensor_ops;
 
 // What the numbers mean unless a kernel says otherwise:
 //   m rows, n outputs, k inputs; span: distance between output rows; heads: attention heads;
@@ -15,10 +13,6 @@ struct Args { uint m, n, k, span, heads, share, len, w, h; float x; uint seed_hi
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 #define ARGS constant Args& p [[buffer(10)]]
-typedef dextents<int, 2> D2;
-template <typename T> using Mat = tensor<device T, D2, tensor_inline>;
-template <typename T> Mat<T> mat(device T* at, int cols, int rows, int span) { return Mat<T>(at, D2(cols, rows), array<int, 2>{1, span}); }
-
 inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
 // ---------------------------------------------------------------- weights
@@ -130,66 +124,6 @@ kernel void quant(device const half4* a [[buffer(0)]], device char4* out [[buffe
     for (uint i = t; i < p.k / 4; i += 32) out[i] = char4(rint(float4(a[i]) * q));
 }
 
-// int8 rows times int8 weights. Each group makes 128 rows of 64 outputs.
-#define INT8_IN device char* a [[buffer(0)]], device float* sa [[buffer(1)]], device char* w [[buffer(2)]], device float* sw [[buffer(3)]]
-constant constexpr int TM = 128, TN = 64;
-constant constexpr auto D8 = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
-typedef matmul2d<D8, execution_simdgroups<4>> Op8;
-typedef Mat<int8_t> M8;
-#define DEST(T) op.get_destination_cooperative_tensor<M8, M8, T>()
-
-kernel void mm8(INT8_IN, device half* out [[buffer(4)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * TM, col = g.x * TN;
-    Op8 op;
-    auto A = mat((device int8_t*)a + row * p.k, p.k, p.m - row, p.k), W = mat((device int8_t*)w + col * p.k, p.k, p.n - col, p.k);
-    auto r = DEST(int32_t);
-    op.run(A, W, r);
-    auto o = DEST(half);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) {
-        auto at = r.get_multidimensional_index(i);
-        o[i] = half(float(r[i]) * sa[row + at[1]] * sw[col + at[0]]);
-    }
-    auto O = mat(out + row * p.span + col, p.n - col, p.m - row, p.span);
-    o.store(O);
-}
-
-// silu(first half of the outputs) * second half; n counts the products.
-kernel void mm8_gate(INT8_IN, device half* out [[buffer(4)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * TM, col = g.x * TN;
-    Op8 op;
-    auto A = mat((device int8_t*)a + row * p.k, p.k, p.m - row, p.k);
-    auto W = mat((device int8_t*)w + col * p.k, p.k, TN, p.k), V = mat((device int8_t*)w + (col + p.n) * p.k, p.k, TN, p.k);
-    auto r = DEST(int32_t);
-    op.run(A, W, r);
-    auto s = DEST(int32_t);
-    op.run(A, V, s);
-    auto o = DEST(half);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) {
-        auto at = r.get_multidimensional_index(i);
-        float f = sa[row + at[1]];
-        o[i] = half(silu(float(r[i]) * f * sw[col + at[0]]) * (float(s[i]) * f * sw[col + p.n + at[0]]));
-    }
-    auto O = mat(out + row * p.span + col, TN, p.m - row, p.span);
-    o.store(O);
-}
-
-// residual += gate * outputs.
-kernel void mm8_add(INT8_IN, device float* x [[buffer(4)]], device const float* gate [[buffer(5)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * TM, col = g.x * TN;
-    Op8 op;
-    auto A = mat((device int8_t*)a + row * p.k, p.k, p.m - row, p.k), W = mat((device int8_t*)w + col * p.k, p.k, TN, p.k);
-    auto r = DEST(int32_t);
-    op.run(A, W, r);
-    auto o = DEST(float);
-    auto X = mat(x + row * p.n + col, TN, p.m - row, p.n);
-    o.load(X);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) {
-        auto at = r.get_multidimensional_index(i);
-        o[i] += float(r[i]) * sa[row + at[1]] * sw[col + at[0]] * gate[col + at[0]];
-    }
-    o.store(X);
-}
-
 // Queries and keys: RMS norm, rotation by position, then 8 bits with a scale per row; values:
 // just moved. In: rows of [q | k | v]; out: one block per head. spin holds (cos, cos, sin, sin)
 // for two pairs at a time.
@@ -213,184 +147,7 @@ kernel void heads(device const half4* a [[buffer(0)]], device const bfloat4* nq 
     if (t == 0) { qs[at / 32] = top.x / 127; ks[at / 32] = top.y / 127; }
 }
 
-// ---------------------------------------------------------------- attention
-
-// A simdgroup holds a 16 x 16 block as 8 numbers per thread: rows b and b+8, four columns each.
-// The layout and the running softmax follow MLX's steel_attention_nax (MIT, (c) 2025 Apple Inc.).
-typedef float vec8[8];
-inline short2 corner(ushort lane) { short q = lane >> 2; return short2(((q & 2) | (lane & 1)) * 4, (q & 4) | ((lane >> 1) & 3)); }
-template <typename T> inline void take(thread vec8& o, const device T* a, int span, short2 c) {
-    a += c.y * span + c.x;
-    UNROLL for (short j = 0; j < 4; j++) { o[j] = a[j]; o[4 + j] = a[8 * span + j]; }
-}
-constant constexpr auto DS = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-constant constexpr auto DQ = matmul2d_descriptor(16, 32, 128, false, true, true);
-constant constexpr auto DV = matmul2d_descriptor(16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
-template <matmul2d_descriptor D> inline void mul(thread vec8& c0, thread vec8& c1, const thread vec8& a, const thread vec8& b0, const thread vec8& b1) {
-    matmul2d<D, execution_simdgroup> op;
-    auto A = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto B = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto C = op.template get_destination_cooperative_tensor<decltype(A), decltype(B), float>();
-    UNROLL for (short i = 0; i < 8; i++) { A[i] = a[i]; B[i] = b0[i]; B[8 + i] = b1[i]; C[i] = c0[i]; C[8 + i] = c1[i]; }
-    op.run(A, B, C);
-    UNROLL for (short i = 0; i < 8; i++) { c0[i] = C[i]; c1[i] = C[8 + i]; }
-}
-
-// One head's attention for 64 queries. m rows, span rows apart per head in q, k and v; the output
-// row is k numbers wide. The scores come from 8-bit q and k (T = int8_t, with their scales in qs
-// and ks) or from half ones. With MASK, row i sees keys below min(i + 1, len).
-template <typename T, bool MASK>
-kernel void attention(device T* q [[buffer(0)]], device T* k [[buffer(1)]], device const half* v [[buffer(2)]], device half* out [[buffer(3)]],
-                      device const float* qs [[buffer(4)]], device const float* ks [[buffer(5)]], ARGS,
-                      uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    int row = g.x * 64 + sg * 16, rows = p.m;
-    short2 c = corner(lane);
-    q += (g.y * p.span + row) * 128;
-    k += g.y / p.share * p.span * 128;
-    qs += g.y * p.span + row;
-    ks += g.y / p.share * p.span;
-    v += g.y / p.share * p.span * 128;
-    out += row * p.k + g.y * 128;
-    float2 scale = 1.44269504089f / sqrt(128.0f);
-    if (sizeof(T) == 1) scale *= float2(qs[c.y], qs[c.y + 8]);
-    vec8 O[8];
-    UNROLL for (short d = 0; d < 8; d++) UNROLL for (short i = 0; i < 8; i++) O[d][i] = 0;
-    float2 top = -FLT_MAX, sum = 0;
-    int stop = MASK ? min(rows, min(int(g.x + 1) * 64, max(int(p.len), 1))) : rows;
-    int2 limit = MASK ? min(int2(row + c.y + 1, row + c.y + 9), int(p.len)) : int2(rows);
-    for (int kb = 0; kb < stop; kb += 32, k += 32 * 128, v += 32 * 128) {
-        vec8 S[2];
-        if constexpr (sizeof(T) == 1) {
-            matmul2d<DQ, execution_simdgroup> op;
-            auto A = mat(q, 128, 16, 128), B = mat(k, 128, 32, 128);
-            auto C = op.template get_destination_cooperative_tensor<Mat<T>, Mat<T>, int32_t>();
-            op.run(A, B, C);
-            UNROLL for (short b = 0; b < 2; b++) UNROLL for (short i = 0; i < 8; i++) S[b][i] = C[b * 8 + i] * ks[kb + b * 16 + c.x + (i & 3)];
-        } else {
-            UNROLL for (short i = 0; i < 8; i++) { S[0][i] = 0; S[1][i] = 0; }
-            #pragma clang loop unroll_count(4)
-            for (short d = 0; d < 8; d++) {
-                vec8 A, B0, B1;
-                take(A, q + d * 16, 128, c);
-                take(B0, k + d * 16, 128, c);
-                take(B1, k + 16 * 128 + d * 16, 128, c);
-                mul<DS>(S[0], S[1], A, B0, B1);
-            }
-        }
-        bool edge = MASK || kb + 32 > rows;
-        float2 now = top;
-        UNROLL for (short b = 0; b < 2; b++) UNROLL for (short i = 0; i < 8; i++) {
-            float s = S[b][i] * scale[i >> 2];
-            if (edge && kb + b * 16 + c.x + (i & 3) >= limit[i >> 2]) s = -FLT_MAX;
-            S[b][i] = s;
-        }
-        UNROLL for (short i = 0; i < 2; i++) {
-            float x = -FLT_MAX;
-            UNROLL for (short b = 0; b < 2; b++) UNROLL for (short j = 0; j < 4; j++) x = max(x, S[b][i * 4 + j]);
-            x = max(x, simd_shuffle_xor(x, ushort(1)));
-            now[i] = max(now[i], max(x, simd_shuffle_xor(x, ushort(8))));
-        }
-        float2 fade = fast::exp2(top - now), add = 0;
-        top = now;
-        UNROLL for (short b = 0; b < 2; b++) UNROLL for (short i = 0; i < 8; i++) { S[b][i] = fast::exp2(S[b][i] - now[i >> 2]); add[i >> 2] += S[b][i]; }
-        add += simd_shuffle_xor(add, ushort(1));
-        add += simd_shuffle_xor(add, ushort(8));
-        sum = sum * fade + add;
-        UNROLL for (short d = 0; d < 8; d++) UNROLL for (short i = 0; i < 8; i++) O[d][i] *= fade[i >> 2];
-        simdgroup_barrier(mem_flags::mem_none);
-        UNROLL for (short d = 0; d < 8; d += 2) {
-            if (d == 4) threadgroup_barrier(mem_flags::mem_none);
-            UNROLL for (short b = 0; b < 2; b++) {
-                vec8 V0, V1;
-                take(V0, v + b * 16 * 128 + d * 16, 128, c);
-                take(V1, v + b * 16 * 128 + d * 16 + 16, 128, c);
-                mul<DV>(O[d], O[d + 1], S[b], V0, V1);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_none);
-    float2 inv = 1.0f / sum;
-    UNROLL for (short r = 0; r < 2; r++) {
-        int y = c.y + r * 8;
-        if (row + y >= rows) continue;
-        UNROLL for (short d = 0; d < 8; d++) UNROLL for (short j = 0; j < 4; j++) out[y * p.k + d * 16 + c.x + j] = half(O[d][r * 4 + j] * inv[r]);
-    }
-}
-template [[host_name("attention")]] kernel void attention<int8_t, false>(device int8_t*, device int8_t*, device const half*, device half*, device const float*, device const float*, ARGS, uint2, ushort, ushort);
-template [[host_name("attention_text")]] kernel void attention<half, true>(device half*, device half*, device const half*, device half*, device const float*, device const float*, ARGS, uint2, ushort, ushort);
-
 // ---------------------------------------------------------------- full-precision layers
-
-#define FLOAT_IN(T) device T* a [[buffer(0)]], device bfloat* w [[buffer(1)]]
-constant constexpr auto DF = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false);
-typedef matmul2d<DF, execution_simdgroups<4>> OpF;
-
-// Rows times weights, to rows of another type.
-template <typename T, typename O>
-kernel void mm(FLOAT_IN(T), device O* out [[buffer(2)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpF op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k);
-    auto W = mat(w + col * p.k, p.k, p.n - col, p.k);
-    auto r = op.template get_destination_cooperative_tensor<Mat<T>, Mat<bfloat>, float>();
-    op.run(A, W, r);
-    auto o = op.template get_destination_cooperative_tensor<Mat<T>, Mat<bfloat>, O>();
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = O(r[i]);
-    auto D = mat(out + row * p.span + col, p.n - col, p.m - row, p.span);
-    o.store(D);
-}
-template [[host_name("mm_float_float")]] kernel void mm<float, float>(device float*, device bfloat*, device float*, ARGS, uint2);
-template [[host_name("mm_bfloat_half")]] kernel void mm<bfloat, half>(device bfloat*, device bfloat*, device half*, ARGS, uint2);
-
-// x * (rows times weights + bias).
-template <typename T>
-kernel void mm_plus(FLOAT_IN(T), device const bfloat* bias [[buffer(2)]], device float* out [[buffer(3)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpF op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k);
-    auto W = mat(w + col * p.k, p.k, p.n - col, p.k);
-    auto r = op.template get_destination_cooperative_tensor<Mat<T>, Mat<bfloat>, float>();
-    op.run(A, W, r);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) { int c = col + r.get_multidimensional_index(i)[0]; r[i] = c < int(p.n) ? (r[i] + float(bias[c])) * p.x : 0.0f; }
-    auto D = mat(out + row * p.span + col, p.n - col, p.m - row, p.span);
-    r.store(D);
-}
-template [[host_name("mm_plus_float")]] kernel void mm_plus<float>(device float*, device bfloat*, device const bfloat*, device float*, ARGS, uint2);
-template [[host_name("mm_plus_bfloat")]] kernel void mm_plus<bfloat>(device bfloat*, device bfloat*, device const bfloat*, device float*, ARGS, uint2);
-
-// residual += rows times weights.
-template <typename T>
-kernel void mm_add(FLOAT_IN(T), device float* x [[buffer(2)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpF op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k);
-    auto W = mat(w + col * p.k, p.k, p.n - col, p.k);
-    auto r = op.template get_destination_cooperative_tensor<Mat<T>, Mat<bfloat>, float>();
-    auto o = op.template get_destination_cooperative_tensor<Mat<T>, Mat<bfloat>, float>();
-    op.run(A, W, r);
-    auto X = mat(x + row * p.n + col, p.n - col, p.m - row, p.n);
-    o.load(X);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] += r[i];
-    o.store(X);
-}
-template [[host_name("mm_add_half")]] kernel void mm_add<half>(device half*, device bfloat*, device float*, ARGS, uint2);
-template [[host_name("mm_add_bfloat")]] kernel void mm_add<bfloat>(device bfloat*, device bfloat*, device float*, ARGS, uint2);
-
-// silu(rows times w) * (rows times u).
-kernel void mm_gate(FLOAT_IN(bfloat), device bfloat* u [[buffer(2)]], device bfloat* out [[buffer(3)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpF op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k);
-    auto W = mat(w + col * p.k, p.k, p.n - col, p.k), U = mat(u + col * p.k, p.k, p.n - col, p.k);
-    auto r = op.get_destination_cooperative_tensor<Mat<bfloat>, Mat<bfloat>, float>();
-    auto s = op.get_destination_cooperative_tensor<Mat<bfloat>, Mat<bfloat>, float>();
-    op.run(A, W, r);
-    op.run(A, U, s);
-    auto o = op.get_destination_cooperative_tensor<Mat<bfloat>, Mat<bfloat>, bfloat>();
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = bfloat(silu(r[i]) * s[i]);
-    auto D = mat(out + row * p.n + col, p.n - col, p.m - row, p.n);
-    o.store(D);
-}
 
 // One row times a matrix; each simdgroup makes one output. h != 0 applies silu to the row first.
 kernel void row_times(device const float4* a [[buffer(0)]], device const bfloat4* w [[buffer(1)]], device float* out [[buffer(2)]], ARGS,
@@ -594,68 +351,6 @@ kernel void norm_only(device const half4* a [[buffer(0)]], device const float4* 
     for (uint i = t; i < n; i += 32) out[r * n + i] = half4(float4(a[r * n + i]) * norm[i] + norm[n + i]);
 }
 
-constant constexpr auto DC = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-typedef matmul2d<DC, execution_simdgroups<4>> OpC;
-typedef Mat<half> MH;
-
-// 3 x 3 convolution of a framed picture, as nine matrix products of 64 pixels each. ADD adds a picture.
-template <bool ADD>
-kernel void conv(device half* a [[buffer(0)]], device half* w [[buffer(1)]], device const bfloat* bias [[buffer(2)]], device half* out [[buffer(3)]], device half* more [[buffer(4)]], ARGS,
-                 uint3 g [[threadgroup_position_in_grid]]) {
-    int col = g.x * 64, x = g.y * 64, y = g.z, k = p.k, wide = p.w + 2;
-    OpC op;
-    auto r = op.get_destination_cooperative_tensor<MH, MH, float>();
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) { int c = col + r.get_multidimensional_index(i)[0]; r[i] = c < int(p.n) ? float(bias[c]) : 0.0f; }
-    for (int s = 0; s < 9; s++) {
-        auto A = mat(a + ((y + s / 3) * wide + x + s % 3) * k, k, p.w - x, k), W = mat(w + (s * p.n + col) * k, k, p.n - col, k);
-        op.run(A, W, r);
-    }
-    auto o = op.get_destination_cooperative_tensor<MH, MH, half>();
-    int at = (y * p.w + x) * p.n + col;
-    if (ADD) {
-        auto M = mat(more + at, p.n - col, p.w - x, p.n);
-        o.load(M);
-        UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = half(float(o[i]) + r[i]);
-    } else UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = half(r[i]);
-    auto O = mat(out + at, p.n - col, p.w - x, p.n);
-    o.store(O);
-}
-template [[host_name("conv")]] kernel void conv<false>(device half*, device half*, device const bfloat*, device half*, device half*, ARGS, uint3);
-template [[host_name("conv_add")]] kernel void conv<true>(device half*, device half*, device const bfloat*, device half*, device half*, ARGS, uint3);
-
-// Every pixel times one matrix, plus bias.
-template <bool ADD>
-kernel void conv1(device half* a [[buffer(0)]], device half* w [[buffer(1)]], device const bfloat* bias [[buffer(2)]], device half* out [[buffer(3)]], device half* more [[buffer(4)]], ARGS,
-                  uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpC op;
-    auto r = op.get_destination_cooperative_tensor<MH, MH, float>();
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) { int c = col + r.get_multidimensional_index(i)[0]; r[i] = c < int(p.n) ? float(bias[c]) : 0.0f; }
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k), W = mat(w + col * p.k, p.k, p.n - col, p.k);
-    op.run(A, W, r);
-    auto o = op.get_destination_cooperative_tensor<MH, MH, half>();
-    if (ADD) {
-        auto M = mat(more + row * p.n + col, p.n - col, p.m - row, p.n);
-        o.load(M);
-        UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = half(float(o[i]) + r[i]);
-    } else UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = half(r[i]);
-    auto O = mat(out + row * p.n + col, p.n - col, p.m - row, p.n);
-    o.store(O);
-}
-template [[host_name("conv1")]] kernel void conv1<false>(device half*, device half*, device const bfloat*, device half*, device half*, ARGS, uint2);
-template [[host_name("conv1_add")]] kernel void conv1<true>(device half*, device half*, device const bfloat*, device half*, device half*, ARGS, uint2);
-
-// The decoder's one-headed attention, in three passes: scores, softmax, mix.
-kernel void scores(device half* a [[buffer(0)]], device half* b [[buffer(1)]], device float* out [[buffer(2)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    OpF op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k), B = mat(b + col * p.k, p.k, p.n - col, p.k);
-    auto r = op.get_destination_cooperative_tensor<MH, MH, float>();
-    op.run(A, B, r);
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) r[i] *= p.x;
-    auto O = mat(out + row * p.n + col, p.n - col, p.m - row, p.n);
-    r.store(O);
-}
 kernel void softmax(device float* a [[buffer(0)]], ARGS, uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_simdgroup]]) {
     a += r * p.n;
     float top = -FLT_MAX, s = 0;
@@ -665,20 +360,6 @@ kernel void softmax(device float* a [[buffer(0)]], ARGS, uint r [[threadgroup_po
     s = 1.0f / simd_sum(s);
     for (uint i = t; i < p.n; i += 32) a[i] = exp(a[i] - top) * s;
 }
-kernel void mix_values(device float* a [[buffer(0)]], device half* b [[buffer(1)]], device half* out [[buffer(2)]], ARGS, uint2 g [[threadgroup_position_in_grid]]) {
-    int row = g.y * 64, col = g.x * 64;
-    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false);
-    matmul2d<d, execution_simdgroups<4>> op;
-    auto A = mat(a + row * p.k, p.k, p.m - row, p.k);
-    auto B = mat(b + col, p.n - col, p.k, p.n);
-    auto r = op.get_destination_cooperative_tensor<Mat<float>, MH, float>();
-    op.run(A, B, r);
-    auto o = op.get_destination_cooperative_tensor<Mat<float>, MH, half>();
-    UNROLL for (ushort i = 0; i < r.get_capacity(); i++) o[i] = half(r[i]);
-    auto O = mat(out + row * p.n + col, p.n - col, p.m - row, p.n);
-    o.store(O);
-}
-
 // Decoder output -> 8-bit pixels with full opacity.
 kernel void pixels(device const half* a [[buffer(0)]], device uchar4* out [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     float3 c = float3(a[i * 3], a[i * 3 + 1], a[i * 3 + 2]);

@@ -124,19 +124,8 @@ pub fn Easel.open(g: Gpu, w: u64, h: u64) -> Easel needs { Mtl } fails { Trouble
     let full = (16 * w + 2) * (16 * h + 2) * 256 * 2
     let deep = 4 * w * h * 512 * 2
     let rows = std.num.min(up(4 * w * h, 64) * 64, LOOK_ROWS)
-    Easel {
-        w, h
-        x: g.alloc(full)?
-        y: g.alloc(full)?
-        framed: g.alloc(full)?
-        sums: g.alloc(up(256 * w * h, 64) * 32 * 8)?
-        norm: g.alloc(1024 * 4)?
-        q: g.alloc(deep)?
-        k: g.alloc(deep)?
-        v: g.alloc(deep)?
-        scores: g.alloc(rows * 4 * w * h * 4)?
-        pixels: g.alloc(256 * w * h * 4 + 128)?
-    }
+    let b = g.alloc_all([full, full, full, up(256 * w * h, 64) * 32 * 8, 1024 * 4, deep, deep, deep, rows * 4 * w * h * 4, 256 * w * h * 4 + 128])?
+    Easel { w, h, x: b[0], y: b[1], framed: b[2], sums: b[3], norm: b[4], q: b[5], k: b[6], v: b[7], scores: b[8], pixels: b[9] }
 }
 
 pub fn Easel.close(e: Easel, g: Gpu) needs { Mtl } {
@@ -152,12 +141,14 @@ priv fn measure(mut g: Gpu, e: Easel, a: Buf, n: Norm, s: Shape) needs { Mtl } f
     g.sync()
 }
 
-/// Convolves the framed picture into `to`, adding `more` if there is one.
+/// Convolves the framed picture into `to`, adding `more` if there is one. This is most of the
+/// decoder's work.
 priv fn convolve(mut g: Gpu, e: Easel, c: Conv, to: Buf, more: Option<Buf>, s: Shape) needs { Mtl } fails { Trouble } {
     let a = Args { n: c.n.to_u32(), ..Shape { k: c.k, ..s }.args() }
     let (name, add) = match more { .Some(m) => ("conv_add", m), .None => ("conv", to) }
     g.run(name, [e.framed, c.w, c.b, to, add], a, up(c.n, 64), up(s.w, 64), s.h, 128)?
     g.sync()
+    g.hand_in(s.w * s.h * 9 * c.n * c.k)?
 }
 
 /// Every pixel times one matrix.
@@ -210,6 +201,7 @@ priv fn Decoder.attend(d: Decoder, mut g: Gpu, e: Easel, s: Shape) needs { Mtl }
         g.sync()
         g.run("mix_values", [e.scores, e.v, e.y.skip(at * 1024)], Args { n: 512, k: n.to_u32(), ..a }, 8, up(m, 64), 1, 128)?
         g.sync()
+        g.hand_in(m * n * 1024)?
         at += m
     }
     blend(mut g, d.out, e.y, e.x, .Some(e.x), s)?
@@ -261,6 +253,11 @@ pub fn Decoder.end(d: Decoder, mut g: Gpu, e: Easel) needs { Mtl } fails { Troub
 
 /// Latents to pixels.
 pub fn Decoder.run(d: Decoder, mut g: Gpu, e: Easel, latents: Buf) needs { Mtl } fails { Trouble } {
+    // The speed so far is that of 8-bit layers; convolutions may be much slower. Afterwards the layers
+    // go on at their own speed, or the guess would grow with every picture.
+    let layers = g.pace
+    g.pace *= 4.0
+    defer g.pace = layers
     d.begin(mut g, e, latents)?
     d.middle(mut g, e)?
     for i in 0..4 { d.level(mut g, e, i)? }

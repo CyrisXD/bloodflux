@@ -1,0 +1,169 @@
+/// The full-precision layers and the decoder's attention: the `mm_` family, `scores` and `mix_values`, in Metal 3 for macOS 15.
+namespace bloodflux
+
+const PLAIN_LAYERS16: str = r##"
+// ---------------------------------------------------------------- matrix products with 32-bit sums
+// A group makes 64 rows of 64 outputs, a quarter per simdgroup, as 4 x 4 blocks of 8 x 8 sums. Both
+// factors pass through threadgroup memory, PF_K inputs at a time, with zeros past the edges. The
+// tiling and the staging follow MLX's steel gemm (MIT, (c) 2023-2024 Apple Inc.).
+
+constant constexpr int PF_K = 32;
+typedef simdgroup_float8x8 pf_sums[4][4];
+#define PF_GROUP uint2 g [[threadgroup_position_in_grid]], PF_THREAD
+#define PF_THREAD ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+// The staged factors. Once the sums are done, the left one's place serves to hand them to the threads.
+#define PF_TILES(A, W) alignas(16) threadgroup A ta[64 * PF_K]; alignas(16) threadgroup W tw[64 * PF_K]; threadgroup float* strip = (threadgroup float*)ta + sg * 256
+
+// Copies a tile of ROWS x WIDE numbers, of which `rows` x `wide` exist; the others become 0.
+template <int ROWS, int WIDE, typename T>
+inline void pf_stage(threadgroup T* to, device const T* from, int stride, int rows, int wide, ushort t) {
+    UNROLL for (int i = t; i < ROWS * WIDE / 4; i += 128) {
+        int r = i / (WIDE / 4), c = i % (WIDE / 4) * 4;
+        vec<T, 4> v = vec<T, 4>(T(0));
+        if (r < rows) {
+            device const T* at = from + r * stride + c;
+            if (c + 4 <= wide) v = vec<T, 4>(at[0], at[1], at[2], at[3]);
+            else UNROLL for (int j = 0; j < 3; j++) if (c + j < wide) v[j] = at[j];
+        }
+        ((threadgroup vec<T, 4>*)to)[i] = v;
+    }
+}
+
+inline void pf_clear(thread pf_sums& s) {
+    UNROLL for (short i = 0; i < 4; i++) UNROLL for (short j = 0; j < 4; j++) s[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+}
+
+// sums += `rows` rows of `a` times `cols` rows of `w`, all k long.
+// PF_TURNED: w is k rows of outputs, `span` apart. PF_PAIR: outputs 0 to 31 come from `w`, 32 to 63 from as many rows of `u`.
+enum pf_way { PF_ROWS, PF_TURNED, PF_PAIR };
+template <pf_way WAY, typename A, typename W>
+inline void pf_mul(thread pf_sums& s, device const A* a, device const W* w, int k, int span, int rows, int cols,
+                   threadgroup A* ta, threadgroup W* tw, ushort t, ushort sg, device const W* u = nullptr) {
+    constexpr bool TURN = WAY == PF_TURNED;
+    threadgroup const A* la = ta + (sg >> 1) * 32 * PF_K;
+    threadgroup const W* lw = tw + (sg & 1) * 32 * (TURN ? 1 : PF_K);
+    for (int x = 0; x < k; x += PF_K) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pf_stage<64, PF_K>(ta, a + x, k, rows, k - x, t);
+        if (TURN) pf_stage<PF_K, 64>(tw, w + long(x) * span, span, k - x, cols, t);
+        else if (WAY == PF_PAIR) {
+            pf_stage<32, PF_K>(tw, w + x, k, cols, k - x, t);
+            pf_stage<32, PF_K>(tw + 32 * PF_K, u + x, k, cols, k - x, t);
+        } else pf_stage<64, PF_K>(tw, w + x, k, cols, k - x, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int z = 0; z < PF_K; z += 8) {
+            simdgroup_matrix<A, 8, 8> A4[4];
+            simdgroup_matrix<W, 8, 8> W4[4];
+            UNROLL for (int i = 0; i < 4; i++) {
+                simdgroup_load(A4[i], la + i * 8 * PF_K + z, PF_K);
+                if (TURN) simdgroup_load(W4[i], lw + z * 64 + i * 8, 64);
+                else simdgroup_load(W4[i], lw + i * 8 * PF_K + z, PF_K, ulong2(0), true);
+            }
+            UNROLL for (int i = 0; i < 4; i++) UNROLL for (int j = 0; j < 4; j++) simdgroup_multiply_accumulate(s[i][j], A4[i], W4[j], s[i][j]);
+        }
+    }
+}
+
+// Runs the last argument for every sum `v` of this simdgroup that exists: row r of `rows`, column c of `cols`.
+#define PF_EACH(sums, ROWS, COLS, ...) \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    UNROLL for (int i_ = 0; i_ < 4; i_++) { \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        UNROLL for (int j_ = 0; j_ < 4; j_++) simdgroup_store(sums[i_][j_], strip + j_ * 8, 32); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        UNROLL for (int e_ = 0; e_ < 8; e_++) { \
+            int r = (sg >> 1) * 32 + i_ * 8 + e_, c = (sg & 1) * 32 + lane; \
+            if (r < (ROWS) && c < (COLS)) { float v = strip[e_ * 32 + lane]; __VA_ARGS__; } \
+        } \
+    }
+
+#define PF_IN(T) device const T* a [[buffer(0)]], device const bfloat* w [[buffer(1)]]
+#define PF_AT int row = g.y * 64, col = g.x * 64, rows = int(p.m) - row, cols = int(p.n) - col, k = p.k; a += long(row) * k
+
+// Rows times weights, to rows of another type.
+template <typename T, typename O>
+kernel void pf_mm(PF_IN(T), device O* out [[buffer(2)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(T, bfloat);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_ROWS>(s, a, w + long(col) * k, k, 0, rows, cols, ta, tw, t, sg);
+    out += long(row) * p.span + col;
+    PF_EACH(s, rows, cols, out[r * int(p.span) + c] = O(v))
+}
+template [[host_name("mm_float_float")]] kernel void pf_mm<float, float>(device const float*, device const bfloat*, device float*, ARGS, uint2, ushort, ushort, ushort);
+template [[host_name("mm_bfloat_half")]] kernel void pf_mm<bfloat, half>(device const bfloat*, device const bfloat*, device half*, ARGS, uint2, ushort, ushort, ushort);
+
+// x * (rows times weights + bias).
+template <typename T>
+kernel void pf_plus(PF_IN(T), device const bfloat* bias [[buffer(2)]], device float* out [[buffer(3)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(T, bfloat);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_ROWS>(s, a, w + long(col) * k, k, 0, rows, cols, ta, tw, t, sg);
+    out += long(row) * p.span + col;
+    PF_EACH(s, rows, cols, out[r * int(p.span) + c] = (v + float(bias[col + c])) * p.x)
+}
+template [[host_name("mm_plus_float")]] kernel void pf_plus<float>(device const float*, device const bfloat*, device const bfloat*, device float*, ARGS, uint2, ushort, ushort, ushort);
+template [[host_name("mm_plus_bfloat")]] kernel void pf_plus<bfloat>(device const bfloat*, device const bfloat*, device const bfloat*, device float*, ARGS, uint2, ushort, ushort, ushort);
+
+// residual += rows times weights.
+template <typename T>
+kernel void pf_add(PF_IN(T), device float* x [[buffer(2)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(T, bfloat);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_ROWS>(s, a, w + long(col) * k, k, 0, rows, cols, ta, tw, t, sg);
+    x += long(row) * p.n + col;
+    PF_EACH(s, rows, cols, x[r * int(p.n) + c] += v)
+}
+template [[host_name("mm_add_half")]] kernel void pf_add<half>(device const half*, device const bfloat*, device float*, ARGS, uint2, ushort, ushort, ushort);
+template [[host_name("mm_add_bfloat")]] kernel void pf_add<bfloat>(device const bfloat*, device const bfloat*, device float*, ARGS, uint2, ushort, ushort, ushort);
+
+// silu(rows times w) * (rows times u), 32 outputs at a time: half of the simdgroups multiply by w, the others by u.
+kernel void mm_gate(PF_IN(bfloat), device const bfloat* u [[buffer(2)]], device bfloat* out [[buffer(3)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(bfloat, bfloat);
+    threadgroup const float* made = (threadgroup const float*)ta;
+    w += long(col) * k; u += long(col) * k;
+    out += long(row) * p.n + col;
+    for (int h = 0; h < 64 && h < cols; h += 32) {
+        pf_sums s;
+        pf_clear(s);
+        pf_mul<PF_PAIR>(s, a, w + h * k, k, 0, rows, cols - h, ta, tw, t, sg, u + h * k);
+        UNROLL for (int i = 0; i < 4; i++) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (int j = 0; j < 4; j++) simdgroup_store(s[i][j], strip + j * 8, 32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Simdgroups 0 and 1 have made rows 0 to 31, 2 and 3 the others; each thread takes four numbers of both products.
+            UNROLL for (int e = 0; e < 4; e++) {
+                int at = (sg & 1) * 128 + e * 32 + lane, r = (sg >> 1) * 32 + i * 8 + at / 32, c = h + at % 32;
+                threadgroup const float* from = made + (sg >> 1) * 512 + at;
+                if (r < rows && c < cols) out[r * int(p.n) + c] = bfloat(silu(from[0]) * from[256]);
+            }
+        }
+    }
+}
+
+// The decoder's one-headed attention, in three passes: scores, softmax, mix.
+kernel void scores(device const half* a [[buffer(0)]], device const half* b [[buffer(1)]], device float* out [[buffer(2)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(half, half);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_ROWS>(s, a, b + long(col) * k, k, 0, rows, cols, ta, tw, t, sg);
+    out += long(row) * p.n + col;
+    PF_EACH(s, rows, cols, out[r * int(p.n) + c] = v * p.x)
+}
+kernel void mix_values(device const float* a [[buffer(0)]], device const half* b [[buffer(1)]], device half* out [[buffer(2)]], ARGS, PF_GROUP) {
+    PF_AT;
+    PF_TILES(float, half);
+    pf_sums s;
+    pf_clear(s);
+    pf_mul<PF_TURNED>(s, a, b + col, k, p.n, rows, cols, ta, tw, t, sg);
+    out += long(row) * p.n + col;
+    PF_EACH(s, rows, cols, out[r * int(p.n) + c] = half(v))
+}
+"##

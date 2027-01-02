@@ -1,0 +1,229 @@
+/// More tests of the matrix products against plain sums: sizes that fill no tile, rows with gaps
+/// between them, and memory after the results that must stay as it was.
+namespace bloodflux
+
+const GUARD: u8 = 0x5A
+
+/// Memory for `bytes` of results and 4096 more, all of it marked.
+fn marked(g: Gpu, bytes: u64) -> Buf needs { Mtl } fails { Trouble } { g.bytes(Vec.filled(bytes + 4096, GUARD))? }
+
+/// Whether everything from `at` on still has its mark.
+fn unmarked(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..b.len() { if b[i] != GUARD { n += 1 } }
+    n
+}
+
+/// Checks `m` rows of `n` numbers, `span` apart, of `size` bytes each, and that nothing else was written.
+fn rows_match(b: [u8], m: u64, n: u64, span: u64, size: u64, want: [f32], most: f64) {
+    let got: Vec<f32> = []
+    let all = if size == 4 { from_floats(b) } else { from_halves(b) }
+    let gaps: u64 = 0
+    for r in 0..m {
+        for i in 0..n { got.push(all[r * span + i]) }
+        if r + 1 < m { for i in (r * span + n) * size..(r + 1) * span * size { if b[i] != GUARD { gaps += 1 } } }
+    }
+    let off = gap(got, want)
+    assert off < most
+    assert gaps == 0
+    assert unmarked(b, ((m - 1) * span + n) * size) == 0
+}
+
+fn gate(x: f32) -> f32 { x / (1.0f32 + std.f32.exp(-x)) }
+
+test "plain: full layers of every type, with gaps between rows" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        for (m, n, k) in [(70u64, 100u64, 192u64), (1, 64, 128), (129, 7, 256)] {
+            let span = n + 28
+            let (a, w, u) = (some(m * k, 1), bfloats(some(n * k, 2)), bfloats(some(n * k, 5)))
+            let (ga, gw, gu) = (g.floats(a)?, g.bytes(w)?, g.bytes(u)?)
+            let (ba, ha) = (bfloats(a), halves(a))
+            let (gba, gha) = (g.bytes(ba)?, g.bytes(ha)?)
+            let shape = Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32(), span: span.to_u32(), x: 0.5 }
+            let tight = Args { span: n.to_u32(), ..shape }
+            let (gx, gy) = (up(n, 64), up(m, 64))
+            let bytes = ((m - 1) * span + n) * 4
+            let (f, h) = (marked(g, bytes)?, marked(g, bytes / 2)?)
+            let (gated, start) = (marked(g, m * n * 2)?, some(m * n, 3))
+            let (p, q) = (marked(g, m * n * 4)?, marked(g, m * n * 4)?)
+            let _ = Mtl.copy_floats(Mtl.contents(p.obj), start, m * n * 4)
+            let _ = Mtl.copy_floats(Mtl.contents(q.obj), start, m * n * 4)
+            g.run("mm_float_float", [ga, gw, f], shape, gx, gy, 1, 128)?
+            g.run("mm_bfloat_half", [gba, gw, h], shape, gx, gy, 1, 128)?
+            g.run("mm_gate", [gba, gw, gu, gated], tight, gx, gy, 1, 128)?
+            g.run("mm_add_half", [gha, gw, p], tight, gx, gy, 1, 128)?
+            g.run("mm_add_bfloat", [gba, gw, q], tight, gx, gy, 1, 128)?
+            let _ = g.finish()?
+            let (fw, fu, fb, fh) = (from_bfloats(w), from_bfloats(u), from_bfloats(ba), from_halves(ha))
+            let (exact, short, half) = (times(a, fw, m, n, k), times(fb, fw, m, n, k), times(fh, fw, m, n, k))
+            rows_match(g.read(f, bytes + 4096), m, n, span, 4, exact, 1.0e-4)
+            rows_match(g.read(h, bytes / 2 + 4096), m, n, span, 2, short, 2.0e-3)
+            let other = times(fb, fu, m, n, k)
+            let got = g.read(gated, m * n * 2 + 4096)
+            assert gap(from_bfloats(got[0..m * n * 2]), [gate(short[i]) * other[i] for i in 0..m * n]) < 0.01
+            assert unmarked(got, m * n * 2) == 0
+            rows_match(g.read(p, m * n * 4 + 4096), m, n, n, 4, [start[i] + half[i] for i in 0..m * n], 1.0e-4)
+            rows_match(g.read(q, m * n * 4 + 4096), m, n, n, 4, [start[i] + short[i] for i in 0..m * n], 1.0e-4)
+        }
+    }
+}
+
+test "plain: layers with a bias in both types" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let (m, n, k) = (70u64, 100u64, 64u64)
+        let (a, w, bias) = (some(m * k, 1), bfloats(some(n * k, 2)), bfloats(some(n, 3)))
+        let ba = bfloats(a)
+        let out = marked(g, m * n * 4)?
+        g.run("mm_plus_bfloat", [g.bytes(ba)?, g.bytes(w)?, g.bytes(bias)?, out], .{ m: 70, n: 100, k: 64, span: 100, x: 2.0 }, 2, 2, 1, 128)?
+        let _ = g.finish()?
+        let (sums, b) = (times(from_bfloats(ba), from_bfloats(w), m, n, k), from_bfloats(bias))
+        rows_match(g.read(out, m * n * 4 + 4096), m, n, n, 4, [(sums[i] + b[i % n]) * 2.0 for i in 0..m * n], 1.0e-4)
+    }
+}
+
+test "plain: 8-bit layers at real widths, with gaps between rows" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        for (m, n, k) in [(130u64, 192u64, 3072u64), (1, 64, 12288)] {
+            let span = n + 64
+            let (a, w, by, start) = (some(m * k, 1), some(2 * n * k, 2), some(n, 4), some(m * n, 3))
+            let (ha, bw) = (halves(a), bfloats(w))
+            let (a8, sa, w8, sw) = (g.alloc(m * k)?, g.alloc(m * 4)?, g.alloc(2 * n * k)?, g.alloc(2 * n * 4)?)
+            g.run("quant", [g.bytes(ha)?, a8, sa], .{ k: k.to_u32() }, m, 1, 1, 32)?
+            g.run("pack_rows", [g.bytes(bw)?, w8, sw], .{ k: k.to_u32(), x: 0.03125 }, 2 * n, 1, 1, 32)?
+            g.sync()
+            let bytes = ((m - 1) * span + n) * 2
+            let (plain, gated, sum) = (marked(g, bytes)?, marked(g, bytes)?, marked(g, m * n * 4)?)
+            let _ = Mtl.copy_floats(Mtl.contents(sum.obj), start, m * n * 4)
+            let shape = Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32(), span: span.to_u32() }
+            let (gx, gy) = (up(n, 64), up(m, 128))
+            g.run("mm8", [a8, sa, w8, sw, plain], shape, gx, gy, 1, 128)?
+            g.run("mm8_gate", [a8, sa, w8, sw, gated], shape, gx, gy, 1, 128)?
+            g.run("mm8_add", [a8, sa, w8, sw, sum, g.floats(by)?], shape, gx, gy, 1, 128)?
+            let _ = g.finish()?
+            // The weights are made small, or products of two sums would not fit a half.
+            // Against the 8-bit numbers themselves, so that packing them does not count as an error.
+            let (fa, fw) = (unpacked(g, a8, sa, m, k), unpacked(g, w8, sw, 2 * n, k))
+            let (one, two) = (times(fa, fw[0..n * k], m, n, k), times(fa, fw[n * k..], m, n, k))
+            rows_match(g.read(plain, bytes + 4096), m, n, span, 2, one, 1.0e-3)
+            rows_match(g.read(gated, bytes + 4096), m, n, span, 2, [gate(one[i]) * two[i] for i in 0..m * n], 2.0e-3)
+            rows_match(g.read(sum, m * n * 4 + 4096), m, n, n, 4, [start[i] + by[i % n] * one[i] for i in 0..m * n], 1.0e-4)
+        }
+    }
+}
+
+/// 8-bit rows as the numbers they stand for.
+fn unpacked(g: Gpu, a: Buf, s: Buf, m: u64, k: u64) -> Vec<f32> needs { Mtl } {
+    let (b, by) = (g.read(a, m * k), from_floats(g.read(s, m * 4)))
+    [(if b[i] > 127 { b[i].to_i32() - 256 } else { b[i].to_i32() }).to_f32() * by[i / k] for i in 0..m * k]
+}
+
+test "plain: attention with shared keys, several heads and a wide result" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        // Four query heads on two key heads; 130 rows need three groups and five blocks of keys.
+        let (rows, span, heads, share, wide, len) = (130u64, 192u64, 4u64, 2u64, 600u64, 100u64)
+        let (q, k, v) = ([3.0f32 * x for x in some(heads * span * 128, 1)], [3.0f32 * x for x in some(2 * span * 128, 2)], some(2 * span * 128, 3))
+        let (hq, hk, hv) = (halves(q), halves(k), halves(v))
+        let (bq, bk, bv) = (g.bytes(hq)?, g.bytes(hk)?, g.bytes(hv)?)
+        let (q8, k8, qs, ks) = (g.alloc(heads * span * 128)?, g.alloc(2 * span * 128)?, g.alloc(heads * span * 4)?, g.alloc(2 * span * 4)?)
+        g.run("quant", [bq, q8, qs], .{ k: 128 }, heads * span, 1, 1, 32)?
+        g.run("quant", [bk, k8, ks], .{ k: 128 }, 2 * span, 1, 1, 32)?
+        g.sync()
+        let bytes = ((rows - 1) * wide + heads * 128) * 2
+        let (open, masked) = (marked(g, bytes)?, marked(g, bytes)?)
+        let shape = Args { m: 130, k: 600, span: 192, len: 100, heads: 4, share: 2 }
+        g.run("attention", [q8, k8, bv, open, qs, ks], shape, 3, heads, 1, 128)?
+        g.run("attention_text", [bq, bk, bv, masked], shape, 3, heads, 1, 128)?
+        let _ = g.finish()?
+        let (fq, fk, fv) = (from_halves(hq), from_halves(hk), from_halves(hv))
+        let (uq, uk) = (unpacked(g, q8, qs, heads * span, 128), unpacked(g, k8, ks, 2 * span, 128))
+        let (all, some_keys): (Vec<f32>, Vec<f32>) = (Vec.filled(rows * heads * 128, 0.0f32), Vec.filled(rows * heads * 128, 0.0f32))
+        for h in 0..heads {
+            let (at, kat) = (h * span * 128, h / share * span * 128)
+            let n = rows * 128
+            let a = attention_sums(uq[at..at + n], uk[kat..kat + n], fv[kat..kat + n], rows, 0, false)
+            let b = attention_sums(fq[at..at + n], fk[kat..kat + n], fv[kat..kat + n], rows, len, true)
+            for r in 0..rows { for c in 0..128 {
+                all[(r * heads + h) * 128 + c] = a[r * 128 + c]
+                some_keys[(r * heads + h) * 128 + c] = b[r * 128 + c]
+            } }
+        }
+        rows_match(g.read(open, bytes + 4096), rows, heads * 128, wide, 2, all, 0.005)
+        rows_match(g.read(masked, bytes + 4096), rows, heads * 128, wide, 2, some_keys, 0.005)
+    }
+}
+
+/// A 3 by 3 convolution of `h` rows of `w` pixels, `c` channels to `n`.
+fn conv_sums(a: [f32], k: [f32], b: [f32], w: u64, h: u64, c: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for y in 0..h { for x in 0..w { for o in 0..n {
+        let sum = b[o].to_f64()
+        for dy in 0..3 { for dx in 0..3 {
+            let (yy, xx) = (y + dy, x + dx)
+            if yy < 1 || xx < 1 || yy > h || xx > w { continue }
+            for i in 0..c { sum += a[((yy - 1) * w + xx - 1) * c + i].to_f64() * k[((o * c + i) * 3 + dy) * 3 + dx].to_f64() }
+        } }
+        out.push(sum.to_f32())
+    } } }
+    out
+}
+
+test "plain: convolutions of any size, added or not" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        // The decoder's own channel counts at both ends, and more pixels than a tile.
+        for (w, h, c, n) in [(70u64, 2u64, 32u64, 3u64), (5, 3, 16, 100), (66, 2, 128, 64)] {
+            let (ha, bk, bb, hm) = (halves(some(w * h * c, 1)), bfloats(some(c * n * 9, 2)), bfloats(some(n, 3)), halves(some(w * h * n, 4)))
+            let (framed, packed) = (g.alloc((w + 2) * (h + 2) * c * 2)?, g.alloc(c * n * 18 + 64)?)
+            let (out, more) = (marked(g, w * h * n * 2)?, marked(g, w * h * n * 2)?)
+            let _ = Mtl.copy_in(Mtl.contents(more.obj), hm, hm.len())
+            let shape = Args { w: w.to_u32(), h: h.to_u32(), k: c.to_u32(), n: n.to_u32() }
+            g.run("frame_plain", [g.bytes(ha)?, framed], shape, w + 2, h + 2, 1, 32)?
+            g.run("pack_conv", [g.bytes(bk)?, packed], shape, n, 1, 1, 32)?
+            g.sync()
+            let gb = g.bytes(bb)?
+            g.run("conv", [framed, packed, gb, out, out], shape, up(n, 64), up(w, 64), h, 128)?
+            // In place, as the decoder does it.
+            g.run("conv_add", [framed, packed, gb, more, more], shape, up(n, 64), up(w, 64), h, 128)?
+            let _ = g.finish()?
+            let want = conv_sums(from_halves(ha), from_bfloats(bk), from_bfloats(bb), w, h, c, n)
+            let add = from_halves(hm)
+            rows_match(g.read(out, w * h * n * 2 + 4096), w * h, n, n, 2, want, 0.003)
+            rows_match(g.read(more, w * h * n * 2 + 4096), w * h, n, n, 2, [want[i] + add[i] for i in 0..want.len()], 0.003)
+        }
+    }
+}
+
+test "plain: every pixel times one matrix, and the decoder's attention" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        for (m, n, k) in [(70u64, 100u64, 32u64), (3, 3, 128), (130, 64, 64)] {
+            let (ha, hw, bb, hm) = (halves(some(m * k, 1)), halves(some(n * k, 2)), bfloats(some(n, 3)), halves(some(m * n, 4)))
+            let (out, more, score) = (marked(g, m * n * 2)?, marked(g, m * n * 2)?, marked(g, m * n * 4)?)
+            let _ = Mtl.copy_in(Mtl.contents(more.obj), hm, hm.len())
+            let (ga, gw, gb) = (g.bytes(ha)?, g.bytes(hw)?, g.bytes(bb)?)
+            let shape = Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32(), x: 0.25 }
+            g.run("conv1", [ga, gw, gb, out, out], shape, up(n, 64), up(m, 64), 1, 128)?
+            g.run("conv1_add", [ga, gw, gb, more, more], shape, up(n, 64), up(m, 64), 1, 128)?
+            g.run("scores", [ga, gw, score], shape, up(n, 64), up(m, 64), 1, 128)?
+            let _ = g.finish()?
+            let (sums, b, add) = (times(from_halves(ha), from_halves(hw), m, n, k), from_bfloats(bb), from_halves(hm))
+            rows_match(g.read(out, m * n * 2 + 4096), m, n, n, 2, [sums[i] + b[i % n] for i in 0..m * n], 0.003)
+            rows_match(g.read(more, m * n * 2 + 4096), m, n, n, 2, [sums[i] + b[i % n] + add[i] for i in 0..m * n], 0.003)
+            rows_match(g.read(score, m * n * 4 + 4096), m, n, n, 4, [x * 0.25 for x in sums], 1.0e-4)
+        }
+        // Here the second matrix is not turned: m by k times k by n. k is the number of pixels.
+        for (m, n, k) in [(70u64, 100u64, 60u64), (5, 512, 132)] {
+            let (a, hb) = (some(m * k, 1), halves(some(k * n, 2)))
+            let out = marked(g, m * n * 2)?
+            g.run("mix_values", [g.floats(a)?, g.bytes(hb)?, out], Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32() }, up(n, 64), up(m, 64), 1, 128)?
+            let _ = g.finish()?
+            let fb = from_halves(hb)
+            let turned = [fb[(i % k) * n + i / k] for i in 0..k * n]
+            rows_match(g.read(out, m * n * 2 + 4096), m, n, n, 2, times(a, turned, m, n, k), 0.003)
+        }
+    }
+}

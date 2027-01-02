@@ -1,6 +1,6 @@
 ---
 name: bloodflux
-description: Make pictures from a description on the user's own Mac with the bloodflux command - free, no API key, nothing uploaded, seconds per picture. Use when the user asks to generate, create, draw or paint an image, photo, illustration, artwork, background, texture, wallpaper, cover or hero picture, or when the work at hand needs a picture that does not exist yet (a website, a game, a slide, a mockup). Needs a Mac with Apple Silicon and macOS 26. Not for editing an existing picture, for charts and diagrams, or for vector logos.
+description: Make pictures from a description on the user's own Mac with the bloodflux command - free, no API key, nothing uploaded, seconds per picture. Use when the user asks to generate, create, draw or paint an image, photo, illustration, artwork, background, texture, wallpaper, cover or hero picture, or when the work at hand needs a picture that does not exist yet (a website, a game, a slide, a mockup). Needs a Mac with Apple Silicon and macOS 26, or macOS 15 for the klein model. Not for editing an existing picture, for charts and diagrams, or for vector logos.
 ---
 
 # BloodFlux
@@ -29,7 +29,7 @@ If `codesign` complains, stop: the file is not the one that was published.
 
 | `-m` | use it for | download, once | memory |
 |---|---|---|---|
-| `klein` (default) | nearly everything; the fastest | 16 GB | 13 GB |
+| `klein` (default) | nearly everything; the fastest | 16 GB | 13 GB, or 6.5 GB on a Mac with 16 GB |
 | `z-image` | more than two or three words in the picture, the most lifelike photos | 33 GB | 17 GB |
 
 `bloodflux: … is not on this Mac` means it still has to be downloaded. **Ask the user first and say how big it is.** Then run this in the background, as it takes a while; if it stops, the same command goes on from there:
