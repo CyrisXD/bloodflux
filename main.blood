@@ -183,7 +183,7 @@ priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks 
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Mtl, Disk, Unix, std.tasks.PoolTasks } {
-        cli.run_as<Options>("bloodflux", "0.1.0") { o =>
+        cli.run_as<Options>("bloodflux", "0.2.0") { o =>
             let why = try {
                 work(o)?
                 return 0
